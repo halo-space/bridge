@@ -82,10 +82,6 @@ impl Users for UserMem {
     async fn find_by_email(&self, email: &str) -> halo::Result<Option<User>> {
         Ok((self.user.email.as_deref() == Some(email)).then(|| self.user.clone()))
     }
-
-    async fn find_by_id(&self, id: i64) -> halo::Result<Option<User>> {
-        Ok((self.user.id == id).then(|| self.user.clone()))
-    }
 }
 
 #[derive(Clone)]
@@ -154,7 +150,7 @@ impl Limits for LimitMem {
         Ok(*self.allow.lock().unwrap())
     }
 
-    async fn fail(&self, _key: &str, rule: Rule) -> halo::Result<Decision> {
+    async fn count(&self, _key: &str, rule: Rule) -> halo::Result<Decision> {
         Ok(Decision::Deny {
             retry_after: rule.lock,
         })
@@ -216,7 +212,7 @@ fn services(
 
 fn user() -> User {
     User {
-        id: 7,
+        subject: "user:7".into(),
         username: "alice".into(),
         email: Some("alice@example.com".into()),
         phone: Some("13800138000".into()),
@@ -242,12 +238,26 @@ async fn pipeline_runs_captcha_sms_and_audit_without_node_dispatch_in_app() {
         },
         events,
     );
+    let mut captcha = Node::input(
+        "captcha",
+        vec![
+            "id".into(),
+            "captcha_type".into(),
+            "text".into(),
+            "offset_x".into(),
+            "angle".into(),
+            "points".into(),
+        ],
+    );
+    for field in ["text", "angle", "points"] {
+        captcha.input.get_mut(field).unwrap().required = false;
+    }
     let pipeline = Pipeline::new(
         "phone",
         vec![
             Node::input("phone", vec!["phone".into()]).edge(None::<String>, "captcha_issue"),
             Node::issue("captcha_issue", "captcha.slider").edge(None::<String>, "captcha"),
-            Node::input("captcha", vec!["id".into()]).edge(None::<String>, "captcha_verify"),
+            captcha.edge(None::<String>, "captcha_verify"),
             Node::verify("captcha_verify", "captcha.slider")
                 .edge(None::<String>, "issue")
                 .limit(3),
@@ -320,7 +330,7 @@ async fn pipeline_runs_captcha_sms_and_audit_without_node_dispatch_in_app() {
             &mut run,
             Event::Input {
                 node: "code".into(),
-                data: serde_json::json!({ "phone": "13800138000", "code": code }),
+                data: serde_json::json!({ "code": code }),
                 at: 3,
             },
         )
@@ -331,7 +341,7 @@ async fn pipeline_runs_captcha_sms_and_audit_without_node_dispatch_in_app() {
     assert_eq!(*events_counter.lock().unwrap(), 1);
     let identity = run.context.identity.expect("identity");
     assert_eq!(identity.provider, "local");
-    assert_eq!(identity.subject, "7");
+    assert_eq!(identity.subject, "user:7");
     assert_eq!(identity.name.as_deref(), Some("alice"));
     assert_eq!(identity.email.as_deref(), Some("alice@example.com"));
     assert_eq!(identity.phone.as_deref(), Some("13800138000"));

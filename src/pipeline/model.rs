@@ -3,6 +3,7 @@ use crate::error::{Error, Result};
 use crate::types::Identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 /// 明确标记不应进入日志、审计或可恢复运行状态的值。
 /// JSON 上下文仍会保留字段名清理作为最后一道防线；调用方在有类型边界的
@@ -58,6 +59,10 @@ pub struct Node {
     pub kind: Kind,
     pub fields: Vec<String>,
     #[serde(default)]
+    pub input: BTreeMap<String, Field>,
+    #[serde(default)]
+    pub output: BTreeMap<String, Field>,
+    #[serde(default)]
     pub args: Value,
     #[serde(default)]
     pub once: bool,
@@ -75,10 +80,16 @@ pub struct Node {
 
 impl Node {
     pub fn input(id: impl Into<String>, fields: Vec<String>) -> Self {
+        let input = fields
+            .iter()
+            .map(|field| (field.clone(), Field::new("any", false)))
+            .collect();
         Self {
             id: id.into(),
             kind: Kind::Input,
             fields,
+            input,
+            output: BTreeMap::new(),
             args: Value::Null,
             once: false,
             timeout: None,
@@ -154,6 +165,8 @@ impl Node {
             id: id.into(),
             kind,
             fields: Vec::new(),
+            input: BTreeMap::new(),
+            output: BTreeMap::new(),
             args: Value::Null,
             once: false,
             timeout: None,
@@ -164,6 +177,40 @@ impl Node {
             limit: None,
         }
     }
+}
+
+/// 能力固定的输入或输出字段。
+///
+/// 字段由能力注册时声明，Pipeline 配置只能引用已经声明的字段。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Field {
+    pub kind: String,
+    #[serde(default = "required_field")]
+    pub required: bool,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+impl Field {
+    pub fn new(kind: impl Into<String>, secret: bool) -> Self {
+        Self {
+            kind: kind.into(),
+            required: true,
+            secret,
+        }
+    }
+
+    pub fn optional(kind: impl Into<String>, secret: bool) -> Self {
+        Self {
+            kind: kind.into(),
+            required: false,
+            secret,
+        }
+    }
+}
+
+fn required_field() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

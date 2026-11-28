@@ -316,13 +316,8 @@ impl Token {
         Ok(claims)
     }
 
-    pub fn renew(&self, token: &str) -> Result<(String, String)> {
-        let claims = self.verify_refresh(token)?;
-        self.renew_claims(&claims)
-    }
-
-    /// 根据已经验证的 Refresh Token Claims 重新签发 Token。
-    pub fn renew_claims(&self, claims: &Claims) -> Result<(String, String)> {
+    /// 根据已经验证的 Refresh Token Claims 签发轮换后的 Token。
+    pub(crate) fn renew_claims(&self, claims: &Claims) -> Result<(String, String)> {
         if claims.kind != "refresh" {
             return Err(Error::TokenError("Expected refresh claims".into()));
         }

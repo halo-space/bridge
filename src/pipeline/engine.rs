@@ -1,5 +1,5 @@
 use super::model::check_value;
-use super::run::clean;
+use super::run::{clean, clean_fields};
 use super::*;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,7 @@ impl Pipeline {
             pipeline_version: self.config_version,
             pipeline_hash: self.config_hash.clone(),
             effects: BTreeMap::new(),
+            sensitive: BTreeSet::new(),
         };
         self.schedule(&mut run, &self.start)?;
         let progress = self.advance(&mut run)?;
@@ -258,7 +259,7 @@ impl Pipeline {
                     )));
                 }
                 if matches!(node.kind, Kind::Input) {
-                    validate_input(&node.fields, &data)?;
+                    validate_input(&node.input, &data)?;
                 }
                 run.steps = run.steps.saturating_add(1);
                 if run.steps > self.max_steps {
@@ -270,10 +271,16 @@ impl Pipeline {
                     });
                 }
                 run.context.data.insert(current.clone(), data.clone());
+                run.sensitive.extend(
+                    node.input
+                        .iter()
+                        .filter(|(_, field)| field.secret)
+                        .map(|(name, _)| name.clone()),
+                );
                 run.context.evidence.push(Evidence {
                     node: current.clone(),
                     at,
-                    data: clean(data.clone()),
+                    data: clean(clean_fields(data.clone(), &node.input)),
                 });
                 if matches!(node.kind, Kind::Verify(_)) {
                     let inherited = run.payloads.get(&current).cloned();
@@ -351,8 +358,14 @@ impl Pipeline {
                         run.context.identity = Some(identity);
                     }
                 }
-                let safe = clean(data.clone());
+                let safe = clean(clean_fields(data.clone(), &node.output));
                 run.context.data.insert(current.clone(), data.clone());
+                run.sensitive.extend(
+                    node.output
+                        .iter()
+                        .filter(|(_, field)| field.secret)
+                        .map(|(name, _)| name.clone()),
+                );
                 run.context.evidence.push(Evidence {
                     node: current.clone(),
                     at,
@@ -506,6 +519,7 @@ impl Pipeline {
             Ok(output) => output,
             Err(error) => return self.runner_error(run, &node_id, node, attempt, error),
         };
+        validate_output(node, &output)?;
         if let Some(timeout) = node.timeout
             && started.elapsed() > Duration::from_secs(timeout)
         {
@@ -664,6 +678,12 @@ impl Pipeline {
                 return self.runner_error(run, &node_id, node, attempt, error);
             }
         };
+        if let Err(error) = validate_output(node, &output) {
+            if let Some(lease) = lease.as_deref() {
+                effects.cancel(&key, lease).await?;
+            }
+            return Err(error);
+        }
         if let Some(timeout) = node.timeout
             && started.elapsed() > Duration::from_secs(timeout)
         {
@@ -1138,21 +1158,94 @@ fn clear_completed(
     }
 }
 
-fn validate_input(fields: &[String], data: &Value) -> Result<()> {
+fn validate_input(fields: &BTreeMap<String, Field>, data: &Value) -> Result<()> {
     if fields.is_empty() {
         return Ok(());
     }
     let object = data
         .as_object()
         .ok_or_else(|| Error::AuthFailed("Pipeline input must be an object".into()))?;
-    for field in fields {
-        if object.get(field).is_none_or(Value::is_null) {
+    for (name, field) in fields {
+        let Some(value) = object.get(name) else {
+            if field.required {
+                return Err(Error::AuthFailed(format!(
+                    "Pipeline input is missing field: {name}"
+                )));
+            }
+            continue;
+        };
+        if value.is_null() {
+            if field.required {
+                return Err(Error::AuthFailed(format!(
+                    "Pipeline input is missing field: {name}"
+                )));
+            }
+            continue;
+        }
+        if !matches_kind(value, &field.kind) {
             return Err(Error::AuthFailed(format!(
-                "Pipeline input is missing field: {field}"
+                "Pipeline input has wrong type: {name}"
+            )));
+        }
+    }
+    if object.keys().any(|name| !fields.contains_key(name)) {
+        return Err(Error::AuthFailed(
+            "Pipeline input fields do not match".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_output(node: &Node, output: &Output) -> Result<()> {
+    let Output::Pass { data, .. } = output else {
+        return Ok(());
+    };
+    if node.output.is_empty() {
+        return Ok(());
+    }
+    let object = data.as_object().ok_or_else(|| {
+        Error::AuthFailed(format!("Pipeline output must be an object: {}", node.id))
+    })?;
+    if object.keys().any(|name| !node.output.contains_key(name)) {
+        return Err(Error::AuthFailed(format!(
+            "Pipeline output fields do not match: {}",
+            node.id
+        )));
+    }
+    for (name, field) in &node.output {
+        let Some(value) = object.get(name) else {
+            if field.required {
+                return Err(Error::AuthFailed(format!(
+                    "Pipeline output is missing field: {name}"
+                )));
+            }
+            continue;
+        };
+        if value.is_null() && !field.required {
+            continue;
+        }
+        if !matches_kind(value, &field.kind) {
+            return Err(Error::AuthFailed(format!(
+                "Pipeline output has wrong type: {} -> {}",
+                node.id, name
             )));
         }
     }
     Ok(())
+}
+
+fn matches_kind(value: &Value, kind: &str) -> bool {
+    match kind {
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "boolean" => value.is_boolean(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "null" => value.is_null(),
+        "any" => true,
+        _ => false,
+    }
 }
 
 fn retryable(error: &Error) -> bool {
@@ -1545,6 +1638,31 @@ mod tests {
             ),
             Err(Error::AuthFailed(message)) if message.contains("account")
         ));
+    }
+
+    #[test]
+    fn evidence_uses_registered_secret_fields() {
+        let mut node = Node::input("input", vec!["account".into(), "pin".into()]);
+        node.input.insert("pin".into(), Field::new("string", true));
+        let pipeline = Pipeline::new("input", vec![node]);
+        let (mut run, _) = pipeline.start(Context::default()).unwrap();
+        pipeline
+            .resume(
+                &mut run,
+                Event::Input {
+                    node: "input".into(),
+                    data: serde_json::json!({"account":"alice", "pin":"1234"}),
+                    at: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            run.context.evidence[0].data,
+            serde_json::json!({"account":"alice"})
+        );
+        assert!(serde_json::to_string(&run).is_err());
+        run.clear();
+        assert!(serde_json::to_string(&run).is_ok());
     }
 
     #[test]
@@ -1960,6 +2078,20 @@ mod tests {
             Progress::Done
         );
         assert_eq!(run.context.data["custom"]["custom"], Value::Bool(true));
+    }
+
+    #[tokio::test]
+    async fn rejects_runner_output_outside_the_contract() {
+        let mut node = Node::effect("custom", "social.custom");
+        node.output
+            .insert("ok".into(), Field::new("boolean", false));
+        let pipeline = Pipeline::new("custom", vec![node]);
+        let (mut run, _) = pipeline.start(Context::default()).unwrap();
+        let result = pipeline.run(&mut run, &Custom).await;
+        assert!(
+            matches!(result, Err(Error::AuthFailed(ref message)) if message.contains("output")),
+            "{result:?}"
+        );
     }
 
     struct BasePass;

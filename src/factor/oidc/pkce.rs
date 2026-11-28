@@ -25,17 +25,15 @@ impl Pkce {
         if !Self::valid(verifier) {
             return Err(Error::InvalidPkce);
         }
-        match method.unwrap_or("plain") {
-            "S256" => {
-                let mut hasher = Sha256::new();
-                hasher.update(verifier.as_bytes());
-                let computed = URL_SAFE_NO_PAD.encode(hasher.finalize());
-                if !same(&computed, challenge) {
-                    return Err(Error::InvalidPkce);
-                }
-            }
-            "plain" if Self::valid(challenge) && same(verifier, challenge) => {}
-            _ => return Err(Error::InvalidPkce),
+        if method != Some("S256") {
+            return Err(Error::InvalidPkce);
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(verifier.as_bytes());
+        let computed = URL_SAFE_NO_PAD.encode(hasher.finalize());
+        if !same(&computed, challenge) {
+            return Err(Error::InvalidPkce);
         }
         Ok(())
     }

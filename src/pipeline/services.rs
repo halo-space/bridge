@@ -289,10 +289,10 @@ impl<S, U, F, P, E, D, L> Services<S, U, F, P, E, D, L> {
         };
         match result {
             Ok(value) => {
-                self.limits.clear(&key).await?;
+                self.limits.reset(&key).await?;
                 Ok(value)
             }
-            Err(error) => match self.limits.fail(&key, rule).await? {
+            Err(error) => match self.limits.count(&key, rule).await? {
                 Decision::Allow => Err(error),
                 Decision::Deny { retry_after } => Err(Error::AuthFailed(format!(
                     "Authentication is locked; retry after {retry_after} seconds"
@@ -353,10 +353,12 @@ fn pass(data: Value) -> Output {
 }
 
 fn identity_pass(user: User) -> Output {
+    let identity = user.identity();
+    let subject = user.subject;
     Output::Pass {
         routes: Vec::new(),
-        data: json!({ "authenticated": true, "subject": user.id.to_string() }),
-        identity: Some(user.identity()),
+        data: json!({ "authenticated": true, "subject": subject }),
+        identity: Some(identity),
         at: crate::pkg::time::now(),
     }
 }

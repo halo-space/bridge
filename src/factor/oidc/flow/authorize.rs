@@ -61,7 +61,10 @@ impl Flow {
             return Err(Error::AuthFailed("Requested scope is not allowed".into()));
         }
 
-        if client.is_public && req.code_challenge.is_none() {
+        if client.is_public
+            && (req.code_challenge.is_none()
+                || req.code_challenge_method.as_deref() != Some("S256"))
+        {
             return Err(Error::InvalidPkce);
         }
 
@@ -70,7 +73,7 @@ impl Flow {
         }
 
         if let Some(method) = req.code_challenge_method.as_deref()
-            && !matches!(method, "S256" | "plain")
+            && method != "S256"
         {
             return Err(Error::InvalidPkce);
         }

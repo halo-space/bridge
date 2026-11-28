@@ -133,15 +133,15 @@ let services = Services::new(secrets, users, factors, passkeys, events, devices,
     .limits(app_limits);
 
 let sms = Node::issue("sms", "sms")
-    // 60 秒内最多签发 5 次；失败锁定策略由 Limits::fail 决定。
+    // 60 秒内最多签发 5 次；失败锁定策略由 Limits::count 决定。
     .args(serde_json::json!({ "limit": 5, "window": 60, "lock": 900 }));
 ```
 
-`allow` 在签发或校验前调用。校验成功后调用 `clear` 清理连续失败记录；校验失败调用 `fail`，调用方可以递增失败次数并返回 `Decision::Deny { retry_after }`。bridge 只传递规则和结果，不保存计数、不创建锁定记录，也不添加租户字段。建议调用方把节点 ID、应用 ID、平台 ID 和租户 ID 加入自己的存储 key。
+`allow` 在签发或校验前调用。校验成功后调用 `reset` 清理连续失败记录；校验失败调用 `count`，调用方可以递增失败次数并返回 `Decision::Deny { retry_after }`。bridge 只传递规则和结果，不保存计数、不创建锁定记录，也不添加租户字段。建议调用方把节点 ID、应用 ID、平台 ID 和租户 ID 加入自己的存储 key。
 
 验证码失败次数必须通过 `Secrets::incr` 原子递增。刷新令牌轮换必须通过 `Secrets::claim` 原子占用旧令牌摘要；同一个旧令牌只有第一个并发请求可以成功。存储不支持这些原子操作时，相关校验会返回错误，调用方应接入 Redis、数据库原子命令或自己的等价实现。
 
-审计事件使用 `Identity` 记录主体，不要求 `user_id` 或整数主键。账号密码等基础能力可以继续通过调用方的 `Users` 读取本地账号资料，但成功后统一输出 `Identity`；业务账号绑定、用户表和主体映射仍由调用方处理。
+审计事件使用 `Identity` 记录主体，不要求 `user_id` 或整数主键。账号密码等基础能力可以继续通过调用方的 `Users` 读取本地账号资料，返回的 `User.subject` 使用字符串主体值，成功后统一输出 `Identity`；业务账号绑定、用户表和主体映射仍由调用方处理。
 
 ### 第二步：创建 Cards
 
@@ -152,6 +152,9 @@ use halo::bridge::{Cards, Op};
 
 // 创建一个空的能力表。实际项目通常在应用启动时创建一次并复用。
 let cards = Cards::new()
+    // Input 能力固定登录页需要的字段。页面只能按这里声明的字段提交。
+    .field(Op::Input, "account", "account", "string", false)
+    .field(Op::Input, "account", "password", "string", true)
     // Verify 表示“校验已经提交的材料”。
     // 这里允许页面配置账号密码校验。
     .add(Op::Verify, "password")
@@ -172,6 +175,12 @@ let cards = Cards::new()
     .arg(Op::Verify, "password", "source", "string", false, false)
     // 给短信签发能力声明一个可选的场景参数 scene。
     .arg(Op::Issue, "sms", "scene", "string", false, false);
+
+// 能力也可以声明固定的输出字段。
+// Runner 返回的数据必须符合这个结构，不能临时增加未知字段。
+let cards = cards
+    .output(Op::Verify, "password", "subject", "string", false)
+    .output(Op::Verify, "password", "authenticated", "boolean", false);
 
 // 导出页面编辑器使用的 JSON Schema。
 // 页面可以根据它显示能力、参数类型和必填关系。
@@ -194,14 +203,27 @@ let schema = cards.schema();
   op   ：节点类别，Input / Check / Issue / Verify / Effect
   code ：能力码，例如 password、totp、sms.send
 
+.field(op, code, name, kind, secret)
+  name   ：能力固定的输入字段名
+  kind   ：字段类型，例如 string、integer、boolean、object
+  secret ：是否属于敏感输入字段
+
+.optional(op, code, name, kind, secret)
+  注册一个可以省略的输入字段。字段仍然属于能力固定契约，页面不能改名或换类型。
+
 .arg(op, code, name, kind, required, secret)
   name     ：页面参数名
   kind     ：参数类型，例如 string、integer、boolean、object
   required ：是否必须填写
   secret   ：是否只能保存为 {"$secret":"..."} 引用
+
+.output(op, code, name, kind, secret)
+  name   ：Runner 固定返回的字段名
+  kind   ：返回字段类型
+  secret ：是否属于敏感输出字段
 ```
 
-例如，下面的配置会被 `Cards` 接受：
+例如，下面的配置会被 `Cards` 接受。`input` 节点的能力码和字段必须与注册表完全一致：
 
 ```json
 {
@@ -238,6 +260,7 @@ let cards = cards.add(Op::Verify, "custom.employee_card");
     {
       "id": "input",
       "type": "input",
+      "code": "account",
       "fields": ["account", "password"],
       "edges": [{"to": "password"}]
     },
@@ -619,11 +642,11 @@ Passkey 通常分成签发注册/认证选项和校验浏览器返回值：
 
 1. 先完成用户身份确认。
 2. 通过 `issue(passkey)` 获取浏览器选项和 state。
-3. 把 state 短期保存到 `Secrets`。
+3. 把 state 短期保存到 `Secrets`。bridge 默认限制注册和认证 state 为 256 KiB，超过限制会在签发或校验时拒绝。可以在 issuer 和 verifier 创建后用 `limit(bytes)` 设置更小的上限。
 4. 接收浏览器 Passkey 响应后提交给 `verify_once(passkey)`，让 bridge 用 `Secrets::take_if` 原子消费状态。使用默认 `Services` 时，Passkey 校验节点也必须提供 `state_key`。
 5. 通过 `Passkeys::update` 做计数器条件更新。
 
-因此，`issue(passkey)` 的结果需要返回给浏览器，浏览器返回的 credential 再由调用方提交给 `input(credential)`；这两个请求之间的 state 由调用方短期保存。直接使用 `verify` 或 `register` 时，调用方必须自己完成同样的单次消费；更安全的入口是 `verify_once` 和 `register_once`。
+因此，`issue(passkey)` 的结果需要返回给浏览器，浏览器返回的 credential 再由调用方提交给 `input(credential)`；这两个请求之间的 state 由调用方短期保存。调用方可以在自己的存储中设置 TTL、压缩和加密，读取后仍需把原始 state 交给 bridge。直接使用 `verify` 或 `register` 时，调用方必须自己完成同样的单次消费；更安全的入口是 `verify_once` 和 `register_once`。
 
 bridge 不保存浏览器 Session，也不决定一个用户是否必须启用 Passkey。
 
@@ -872,6 +895,8 @@ let profile = provider
     .await?;
 let identity = profile.identity();
 ```
+
+bridge 的授权码流程只接受 `S256`。调用方必须保存 `Pkce::new()` 返回的 verifier，在授权地址中提交对应 challenge，并在换 Token 时提交原始 verifier。缺少 `code_challenge_method` 或使用 `plain` 都会被拒绝；机密客户端可以不启用 PKCE，但一旦提交 PKCE 参数也必须使用 `S256`。
 
 这段代码不会创建本地用户，也不会保存第三方 access token。`profile.identity()` 只返回 `Identity { provider, subject, ... }`；调用方决定是否绑定已有账号、创建业务账号、要求二次验证或建立 Session。Provider 只接受 RS256 且要求 Discovery 返回的 `issuer`、`kid`、`audience`、有效期和 nonce 全部匹配。
 
@@ -1224,4 +1249,4 @@ cargo bench --bench security
 
 包含客户端密钥、SMTP 密码、短信密钥、LDAP 密码、Token、授权码或 Passkey 状态的公共模型不提供默认 `Debug` 输出，避免调用日志意外打印认证材料；需要记录时只记录主体、Provider、节点和结果等非敏感摘要。
 
-风险节点统一读取 `RiskContext` 和 `UserHistory`，输出 `allow`、`mfa` 或 `block` 路由；调用方可以把 `mfa` 接到 TOTP、Passkey 或短信节点。频控和锁定统一使用 `limit`、`window`、`lock` 与 `Limits` trait；验证成功清除失败计数，失败交给 `Limits::fail` 决定是否锁定。重认证由 `rules::Reauth` 表达，身份、租户和策略存储仍由调用方负责。
+风险节点统一读取 `RiskContext` 和 `UserHistory`，输出 `allow`、`mfa` 或 `block` 路由；调用方可以把 `mfa` 接到 TOTP、Passkey 或短信节点。频控和锁定使用同一个可替换的 `Limits` trait，但方法语义分开。`allow` 只判断当前节点的发送或执行窗口，`count` 统计认证失败并返回锁定决策，`reset` 清除认证成功后的连续失败状态。调用方可以为发送频控和认证锁定使用不同的 key 或不同的存储。重认证由 `rules::Reauth` 表达，身份、租户和策略存储仍由调用方负责。

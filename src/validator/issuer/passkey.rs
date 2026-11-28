@@ -1,5 +1,6 @@
 use crate::error::Result;
 use crate::factor::passkey::Passkey as StoredPasskey;
+use crate::validator::passkey::{DEFAULT_STATE_LIMIT, state as limit_state};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
@@ -10,6 +11,7 @@ use webauthn_rs::prelude::{
 /// Passkey 注册和认证选项签发器。
 pub struct Passkey {
     webauthn: Webauthn,
+    state_limit: usize,
 }
 
 impl Passkey {
@@ -22,7 +24,21 @@ impl Passkey {
         let webauthn = builder
             .build()
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
-        Ok(Self { webauthn })
+        Ok(Self {
+            webauthn,
+            state_limit: DEFAULT_STATE_LIMIT,
+        })
+    }
+
+    /// 设置注册和认证状态的最大序列化大小。
+    pub fn limit(mut self, limit: usize) -> Result<Self> {
+        if limit == 0 {
+            return Err(crate::error::Error::WebAuthnError(
+                "Passkey state limit must be greater than zero".into(),
+            ));
+        }
+        self.state_limit = limit;
+        Ok(self)
     }
 
     /// 为新凭证签发注册选项和结构化状态。
@@ -46,8 +62,11 @@ impl Passkey {
         Ok(Start {
             options: serde_json::to_value(options)
                 .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
-            state: serde_json::to_string(&state)
-                .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
+            state: limit_state(
+                serde_json::to_string(&state)
+                    .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
+                self.state_limit,
+            )?,
         })
     }
 
@@ -70,8 +89,11 @@ impl Passkey {
         Ok(Start {
             options: serde_json::to_value(options)
                 .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
-            state: serde_json::to_string(&AuthState { state, passkeys })
-                .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
+            state: limit_state(
+                serde_json::to_string(&AuthState { state, passkeys })
+                    .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
+                self.state_limit,
+            )?,
         })
     }
 }

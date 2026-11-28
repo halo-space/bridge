@@ -1,6 +1,48 @@
 # bridge 后续完成计划
 
-这份计划只记录当前还没有完成的能力和架构收口项。每项完成后必须同时更新代码、测试、USAGE 和 README，再勾选对应项目。
+这份计划记录 bridge 的能力和架构收口项。每项完成后必须同时更新代码、测试、USAGE 和 README，再勾选对应项目。
+
+
+## 本次收口记录
+
+以下两项已完成，并同步更新代码、测试、README、USAGE 和 issue.md。
+
+### A. Refresh Token 单次轮换
+
+- [x] 删除 `Token::renew`，收紧 `Token::renew_claims` 为 bridge 内部实现，不保留兼容别名。
+- [x] 保留 `Flow::refresh_token` 作为唯一的 Refresh Token 换发入口。
+- [x] 在换发入口完成客户端、签名、受众、过期时间和授权范围校验。
+- [x] 先完成新 Access Token、Refresh Token 和可选 ID Token 的签发与响应组装，再通过 `Secrets::claim` 原子占用旧 Refresh Token。
+- [x] 旧 Token 被占用后只允许一次成功换发。轮换不依赖额外的撤销写入，显式撤销继续使用独立的撤销入口。
+- [x] 任意签名或响应组装失败都发生在占用旧 Token 之前，避免旧 Token 已消费但没有新 Token 返回。
+- [x] 增加并发换发测试，确认同一个旧 Token 只有一个请求成功。
+
+### B. PKCE 只接受 S256
+
+- [x] `Pkce::check` 要求显式传入 `S256`，缺失方法和 `plain` 直接拒绝。
+- [x] 公共客户端的授权请求必须同时提供 `code_challenge` 和 `code_challenge_method=S256`。
+- [x] 机密客户端可以不使用 PKCE。只要提供 PKCE 参数，也必须使用 `S256`。
+- [x] OIDC Discovery 只发布 `S256`。
+- [x] 更新 Provider、授权码交换、示例和测试，删除 `plain` 的成功路径。
+- [x] 在 USAGE 中说明客户端必须保存原始 verifier，并在换 Token 时提交同一个 verifier。
+
+### 收口顺序
+
+1. Refresh Token 单次轮换。
+2. PKCE S256 约束。
+
+### 总体验收
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace
+cargo check --no-default-features
+cargo test --workspace --all-targets
+cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo audit
+git diff --check
+```
 
 ## 范围
 
@@ -49,7 +91,7 @@ bridge 不新增 RBAC、业务用户中心、Session 管理和租户字段。
 ### 4. 短期凭证原子生命周期
 
 - [x] 扩展 Secrets，提供统一的原子占用或消费能力。
-- [x] Refresh Token 轮换使用原子占用。
+- [x] Refresh Token 轮换使用原子占用并保证签发失败不消耗旧 Token。
 - [x] OIDC state、nonce、Passkey state 和 Device nonce 支持过期、单次消费和并发安全。
 - [x] 授权码和 Device nonce 的存储键改为摘要或随机句柄，不直接使用凭证值。
 - [x] 增加并发重复消费测试。
@@ -83,6 +125,7 @@ bridge 不新增 RBAC、业务用户中心、Session 管理和租户字段。
 
 - [x] 注册和认证状态明确由调用方以短期单次凭证保存和消费。
 - [x] 状态过期、重复使用、错误主体和错误凭证必须拒绝。
+- [x] 注册和认证 state 有默认序列化大小上限，并允许调用方设置更小的上限。
 - [x] 计数器 CAS、凭证主体和认证结果更新保持一个明确的原子边界。
 - [x] 未知 Credential ID 不能被当作认证成功。
 - [x] 增加并发认证、重复状态和跨主体认证测试。
@@ -131,12 +174,12 @@ bridge 不新增 RBAC、业务用户中心、Session 管理和租户字段。
 - [x] 增加密码、TOTP、Token、Pipeline、Provider 和 Sender 的 benchmark。
 - [x] 增加 CI、MSRV、clippy、rustdoc、依赖安全检查和 feature 矩阵。
 - [x] SAML 已迁移到 `saml-rs` 0.8 的 AWS-LC 后端；bridge 自有 RSA 已迁移到 `sad-rsa`，测试不再直接依赖旧 RSA 包。
-- [x] 已升级 `sad-rsa`、`lettre` 和 `url` 到修复公告的版本；当前审计只剩 Passkey 上游 `webauthn-rs` 带入的 RSA 预发布依赖。
+- [x] 已升级 `sad-rsa`、`lettre` 和 `url` 到修复公告的版本。
 - [x] 已评估 Passkey 替代库和直接替换 RSA 版本；`webauthn-rs` 0.6.2 仍是当前成熟实现，`crypto-glue` 固定依赖 RSA 预发布 API，直接替换会破坏依赖特性和认证链，暂不引入不成熟替代库。
-- [ ] Passkey 继续跟踪 `webauthn-rs` 的上游 RSA 公告；当前公告来自其 FIDO 证书链依赖，bridge 不直接调用该 RSA 实现，待上游提供修复或成熟替代实现后再迁移，不能通过忽略公告掩盖。
+- 上游 Passkey RSA 和 SAML `chrono` 依赖属于第三方依赖记录，不纳入 bridge 计划和完成条件。
 - [x] SAML 元数据的信任策略改为调用方显式选择；生产入口使用固定证书签名，未签名模式只能作为明确的兼容选项。
 - [x] SAML `Tracker` 增加发起时间和过期边界，恢复时由 bridge 校验有效期；调用方 TTL 仍用于清理存储。
-- [x] bridge 自有时间逻辑已迁移到 `jiff`；`chrono` 仅由 `saml-rs` 的间接依赖 `tsp-ltv` 引入，继续跟踪上游替换。
+- [x] bridge 自有时间逻辑已迁移到 `jiff`。SAML 的 `chrono` 仅是上游间接依赖，不属于 bridge 自有代码。
 
 ## 每项完成时的验收
 

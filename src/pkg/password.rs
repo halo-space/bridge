@@ -358,7 +358,7 @@ mod tests {
     fn custom_codec_can_verify_user() {
         let codecs = Codecs::default().with(Demo);
         let user = User {
-            id: 1,
+            subject: "1".into(),
             username: "alice".into(),
             email: None,
             phone: None,

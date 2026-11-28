@@ -33,9 +33,9 @@ pub use factor::oidc::{Nonce, Pkce, State};
 #[cfg(feature = "full")]
 pub use pipeline::Services;
 pub use pipeline::{
-    Arg, Card, Cards, Claim, Context, Edge, EdgeConfig, Effect, Effects, Event, Fallback, Join,
-    Kind, Node, NodeConfig, Op, Output, Pipeline, PipelineConfig, Progress, Resolve, Run, Runner,
-    Secret, Sensitive, secret,
+    Arg, Card, Cards, Claim, Context, Edge, EdgeConfig, Effect, Effects, Event, Fallback, Field,
+    Join, Kind, Node, NodeConfig, Op, Output, Pipeline, PipelineConfig, Progress, Resolve, Run,
+    Runner, Secret, Sensitive, secret,
 };
 pub use pkg::password::{Algorithm, Argon2id, Bcrypt, Codec, Codecs, Password, Pbkdf2, Sm3};
 pub use pkg::recovery::RecoveryCode;
@@ -80,8 +80,8 @@ pub mod bridge {
         Algorithm, Arg, Argon2id, AuditEvent, AuditEventType, AuditOutcome, Bcrypt,
         CaptchaChallenge, CaptchaType, CaptchaVerifyReq, Card, Cards, Claim, Clients, Codec,
         Codecs, Context, Decision, Devices, Edge, EdgeConfig, Effect, Effects, Error, Event,
-        Events, Factors, Fallback, Identity, Join, Kind, Limits, Method, Node, NodeConfig, Nonce,
-        Noop, OAuthClient, Op, Output, Passcode, Passkeys, Password, Pbkdf2, Pipeline,
+        Events, Factors, Fallback, Field, Identity, Join, Kind, Limits, Method, Node, NodeConfig,
+        Nonce, Noop, OAuthClient, Op, Output, Passcode, Passkeys, Password, Pbkdf2, Pipeline,
         PipelineConfig, Progress, Reauth, RecoveryCode, Resolve, Result, RiskAssessment,
         RiskConfig, RiskDecision, RiskEngine, Rule, Run, Runner, Scene, Secret, Secrets, Sensitive,
         Sm3, Totp, Users, secret,

@@ -80,7 +80,7 @@ Bridge 不保存业务用户，也不执行账号绑定。Provider 只把第三�
 | 企业微信、钉钉 | 已实现 | 授权码交换和 Identity 输出 |
 | OIDC Authorization Code | 已实现 | 授权码、PKCE、state、nonce、客户端校验、统一 Identity、TokenResponse、ID Token、Refresh Token 轮换和撤销校验 |
 | UserInfo、Introspection、隐式授权 | 边界已确定 | Bridge 不维护业务用户；应用层可以用 Token 校验结果自行返回用户信息；只支持授权码 + PKCE |
-| Passkey / WebAuthn | 已实现 | 注册、登录、设备状态和计数器更新；凭证由调用方保存 |
+| Passkey / WebAuthn | 已实现 | 注册、登录、设备状态和计数器更新；凭证和短期认证状态由调用方保存，bridge 默认限制单个 state 为 256 KiB |
 | Device | 已实现 | RSA-SHA256 nonce 证明、启停、时间窗口和 `Devices` 存储契约 |
 | Pipeline | 已实现 | 支持输入、检查、风险评分、签发、发送、校验、审计、内置 `Services` 执行绑定、路由分支、All/Any 汇聚、有限循环、上下文传递、重试、拒绝和暂停继续 |
 | 风险决策和审计模型 | 已实现 | 由调用方负责持久化和策略接入 |
@@ -116,7 +116,7 @@ pub trait Limits { /* 发送、验证频控和失败锁定 */ }
 
 Pipeline 的 `Services` 是 bridge 提供的可选默认适配器，不是能力边界。调用方可以完全替换用户名密码、验证码、TOTP、Passkey、社交和企业认证的实现；`Fallback` 会优先使用调用方处理器，再回退到默认适配器。
 
-`Services::new(...)` 默认使用不限制的 `Noop`。需要频控时，调用方通过 `.limits(store)` 注入自己的 `Limits` 实现；节点 `args` 中同时配置 `limit` 和 `window` 后才会启用限制，例如 `{"limit": 5, "window": 60, "lock": 900}`。短信、邮件、验证码、密码和 TOTP 节点会先调用 `allow`，校验成功调用 `clear`，失败调用 `fail`。key、计数、锁定时间和租户/应用命名空间都由调用方存储实现负责。
+`Services::new(...)` 默认使用不限制的 `Noop`。需要频控时，调用方通过 `.limits(store)` 注入自己的 `Limits` 实现；节点 `args` 中同时配置 `limit` 和 `window` 后才会启用限制，例如 `{"limit": 5, "window": 60, "lock": 900}`。短信、邮件和验证码的发送节点会先调用 `allow`，密码、验证码和 TOTP 的校验节点在成功后调用 `reset`，失败后调用 `count`。`allow` 负责当前节点的执行窗口，`count` 和 `reset` 负责连续认证失败与锁定。key、计数、锁定时间和业务命名空间都由调用方存储实现负责。
 
 页面配置使用固定能力码；自定义能力使用 `custom.*` 命名空间，例如 `custom.card`，并且必须先注册后才能被页面引用。
 
@@ -124,7 +124,9 @@ Pipeline 的 `Services` 是 bridge 提供的可选默认适配器，不是能力
 
 页面配置通过 `PipelineConfig` 编译，并使用 `Cards` 校验固定能力码；自定义能力例如 `custom.card` 必须先注册。节点的 `args` 会传给用户自己的 `Runner`。
 
-`Cards::schema()` 会生成页面编辑器需要的字段说明：可以选择哪些能力、每个能力需要填写什么参数，以及哪些参数必须保密。编译配置时会检查参数类型、未知参数和保密引用。页面里只保存类似 `secret("...")` 的引用，真实密钥由应用层读取。
+`Input` 节点也需要注册能力码。它的 `fields` 必须与该能力注册的字段完全一致，认证请求只能提交这些字段。
+
+`Cards::schema()` 会生成页面编辑器需要的字段说明：可以选择哪些能力、每个能力需要填写什么输入字段和参数、会返回哪些输出字段，以及哪些字段必须保密。输入字段和输出字段在能力注册时固定，Pipeline 配置只能引用已经注册的字段。编译配置时会检查字段、参数类型、未知参数和保密引用。页面里只保存类似 `secret("...")` 的引用，真实密钥由应用层读取。
 
 发布配置前可以调用 `Cards::run` 检查当前执行器是否支持所有步骤；它只做发布前检查，真正登录仍由 `Pipeline::run` 执行。
 
@@ -166,7 +168,7 @@ OIDC 相关代码位于 `factor/oidc`：
 - `provider/` 构造第三方授权地址，读取 Discovery/JWKS，校验 ID Token，并把外部身份源返回的信息转换成统一的 `Identity`
 - 用户、客户端和业务数据由调用方提供，Bridge 不创建业务用户
 
-服务端 `Discovery` 只声明当前实现的 Authorization Code、PKCE、JWKS 和撤销能力。外部 Provider 使用 `factor::oidc::Config` 和 `factor::oidc::Provider`；调用方保存 state、nonce、PKCE verifier，并在回调时把验证后的 `Identity` 交给自己的账号绑定或登录流程。
+服务端 `Discovery` 只声明当前实现的 Authorization Code、PKCE、JWKS 和撤销能力，PKCE 只接受 `S256`。外部 Provider 使用 `factor::oidc::Config` 和 `factor::oidc::Provider`；调用方保存 state、nonce、PKCE verifier，并在回调时把验证后的 `Identity` 交给自己的账号绑定或登录流程。
 
 ## Pipeline 示例
 

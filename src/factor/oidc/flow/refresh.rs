@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 impl Flow {
     /// 校验并处理 Refresh Token 换发 (grant_type=refresh_token)
-    pub async fn exchange_refresh_token<C: Clients, K: Secrets>(
+    pub async fn refresh_token<C: Clients, K: Secrets>(
         client_store: &C,
         token: &Token,
         kv: &K,
@@ -52,23 +52,8 @@ impl Flow {
             return Err(Error::TokenError("Refresh token revoked".into()));
         }
 
-        let remaining = (claims.exp - crate::pkg::time::now()).max(1) as u64;
-        let key = crate::token::refresh_key(refresh_token);
-        if !kv
-            .claim(&key, &Uuid::new_v4().to_string(), remaining)
-            .await?
-        {
-            return Err(Error::TokenError("Refresh token already used".into()));
-        }
-
-        let tokens = match token.renew_claims(&claims) {
-            Ok(tokens) => tokens,
-            Err(error) => {
-                let _ = kv.del(&key).await;
-                return Err(error);
-            }
-        };
-        Self::revoke_token(kv, refresh_token, remaining).await?;
+        // 先签发并组装完整响应，确保失败时旧 Token 仍可重试。
+        let tokens = token.renew_claims(&claims)?;
         let id_token = if claims
             .scope
             .as_deref()
@@ -78,13 +63,26 @@ impl Flow {
         } else {
             None
         };
-        Ok(TokenResponse {
+
+        let response = TokenResponse {
             access_token: tokens.0,
             token_type: "Bearer".into(),
             expires_in: token.access_ttl(),
             refresh_token: Some(tokens.1),
             id_token,
             scope: claims.scope,
-        })
+        };
+
+        // 最后原子占用旧 Token，保证并发请求只有一个成功。
+        let remaining = (claims.exp - crate::pkg::time::now()).max(1) as u64;
+        let key = crate::token::refresh_key(refresh_token);
+        if !kv
+            .claim(&key, &Uuid::new_v4().to_string(), remaining)
+            .await?
+        {
+            return Err(Error::TokenError("Refresh token already used".into()));
+        }
+
+        Ok(response)
     }
 }

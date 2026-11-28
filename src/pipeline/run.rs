@@ -1,4 +1,4 @@
-use super::Context;
+use super::{Context, Field};
 use crate::types::Identity;
 use serde::ser::Error as SerError;
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,8 @@ pub struct Run {
     pub pipeline_hash: Option<String>,
     #[serde(default)]
     pub effects: BTreeMap<String, Effect>,
+    #[serde(default)]
+    pub sensitive: BTreeSet<String>,
 }
 
 impl Run {
@@ -75,6 +77,18 @@ impl Run {
         for effect in self.effects.values_mut() {
             effect.data = clean(std::mem::replace(&mut effect.data, Value::Null));
         }
+        for value in self.context.data.values_mut() {
+            let current = std::mem::replace(value, Value::Null);
+            *value = clean_names(current, &self.sensitive);
+        }
+        for value in self.payloads.values_mut() {
+            let current = std::mem::replace(value, Value::Null);
+            *value = clean_names(current, &self.sensitive);
+        }
+        for effect in self.effects.values_mut() {
+            let current = std::mem::replace(&mut effect.data, Value::Null);
+            effect.data = clean_names(current, &self.sensitive);
+        }
     }
 }
 
@@ -99,6 +113,7 @@ struct RunWire<'a> {
     pipeline_version: u16,
     pipeline_hash: &'a Option<String>,
     effects: &'a BTreeMap<String, Effect>,
+    sensitive: &'a BTreeSet<String>,
 }
 
 impl Serialize for Run {
@@ -107,6 +122,11 @@ impl Serialize for Run {
         S: serde::Serializer,
     {
         if self.context.data.values().any(contains_secret)
+            || self
+                .context
+                .data
+                .values()
+                .any(|value| contains_names(value, &self.sensitive))
             || contains_secret(&self.context.request)
             || self
                 .context
@@ -123,6 +143,14 @@ impl Serialize for Run {
                 .effects
                 .values()
                 .any(|effect| contains_secret(&effect.data))
+            || self
+                .payloads
+                .values()
+                .any(|value| contains_names(value, &self.sensitive))
+            || self
+                .effects
+                .values()
+                .any(|effect| contains_names(&effect.data, &self.sensitive))
         {
             return Err(S::Error::custom(
                 "Pipeline Run contains pending authentication material; execute or clear it before persistence",
@@ -151,6 +179,7 @@ impl Serialize for Run {
             pipeline_version: self.pipeline_version,
             pipeline_hash: &self.pipeline_hash,
             effects: &self.effects,
+            sensitive: &self.sensitive,
         }
         .serialize(serializer)
     }
@@ -197,12 +226,62 @@ pub(crate) fn clean(value: Value) -> Value {
     }
 }
 
+pub(crate) fn clean_fields(value: Value, fields: &BTreeMap<String, Field>) -> Value {
+    match value {
+        Value::Object(mut object) => {
+            object.retain(|key, _| !fields.get(key).is_some_and(|field| field.secret));
+            for value in object.values_mut() {
+                let current = std::mem::replace(value, Value::Null);
+                *value = clean_fields(current, fields);
+            }
+            Value::Object(object)
+        }
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(|value| clean_fields(value, fields))
+                .collect(),
+        ),
+        value => value,
+    }
+}
+
+pub(crate) fn clean_names(value: Value, names: &BTreeSet<String>) -> Value {
+    match value {
+        Value::Object(mut object) => {
+            object.retain(|key, _| !names.contains(key));
+            for value in object.values_mut() {
+                let current = std::mem::replace(value, Value::Null);
+                *value = clean_names(current, names);
+            }
+            Value::Object(object)
+        }
+        Value::Array(values) => Value::Array(
+            values
+                .into_iter()
+                .map(|value| clean_names(value, names))
+                .collect(),
+        ),
+        value => value,
+    }
+}
+
 pub(crate) fn contains_secret(value: &Value) -> bool {
     match value {
         Value::Object(object) => object
             .iter()
             .any(|(key, value)| secret_name(key) || contains_secret(value)),
         Value::Array(values) => values.iter().any(contains_secret),
+        _ => false,
+    }
+}
+
+pub(crate) fn contains_names(value: &Value, names: &BTreeSet<String>) -> bool {
+    match value {
+        Value::Object(object) => object
+            .iter()
+            .any(|(key, value)| names.contains(key) || contains_names(value, names)),
+        Value::Array(values) => values.iter().any(|value| contains_names(value, names)),
         _ => false,
     }
 }

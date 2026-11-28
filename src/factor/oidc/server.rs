@@ -42,7 +42,7 @@ impl OidcDiscovery {
                 "email".into(),
                 "nonce".into(),
             ],
-            code_challenge_methods_supported: vec!["S256".into(), "plain".into()],
+            code_challenge_methods_supported: vec!["S256".into()],
         }
     }
 }

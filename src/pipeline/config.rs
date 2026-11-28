@@ -1,9 +1,9 @@
-use super::{Edge, Join, Node, Pipeline, Runner};
+use super::{Edge, Field, Join, Node, Pipeline, Runner};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -69,10 +69,10 @@ fn default_version() -> u16 {
 impl PipelineConfig {
     pub fn compile_with(&self, cards: &Cards) -> Result<Pipeline> {
         cards.validate(self)?;
-        self.clone().compile()
+        self.clone().compile(cards)
     }
 
-    pub(crate) fn compile(self) -> Result<Pipeline> {
+    pub(crate) fn compile(self, cards: &Cards) -> Result<Pipeline> {
         if self.version != 1 {
             return Err(Error::Internal(format!(
                 "Unsupported pipeline config version: {}",
@@ -84,7 +84,7 @@ impl PipelineConfig {
         let nodes = self
             .nodes
             .into_iter()
-            .map(NodeConfig::compile)
+            .map(|node| node.compile(cards))
             .collect::<Result<Vec<_>>>()?;
         let mut pipeline = Pipeline::new(self.start, nodes);
         if let Some(max_steps) = self.max_steps {
@@ -105,14 +105,14 @@ fn config_hash(config: &PipelineConfig) -> Result<String> {
 }
 
 impl NodeConfig {
-    fn compile(self) -> Result<Node> {
+    fn compile(self, cards: &Cards) -> Result<Node> {
         let code = self.code.unwrap_or_default();
         let mut node = match self.op {
             Op::Input => Node::input(self.id, self.fields),
-            Op::Check => Node::check(self.id, code),
-            Op::Issue => Node::issue(self.id, code),
-            Op::Verify => Node::verify(self.id, code),
-            Op::Effect => Node::effect(self.id, code),
+            Op::Check => Node::check(self.id, &code),
+            Op::Issue => Node::issue(self.id, &code),
+            Op::Verify => Node::verify(self.id, &code),
+            Op::Effect => Node::effect(self.id, &code),
         };
         node.args = self.args;
         node.join = self.join;
@@ -129,6 +129,16 @@ impl NodeConfig {
                 to: edge.to,
             })
             .collect();
+        if self.op != Op::Input
+            && let Some(card) = cards.card(self.op, &code)
+        {
+            node.input = card.fields.clone();
+            node.output = card.output.clone();
+        } else if self.op == Op::Input
+            && let Some(card) = cards.card(self.op, &code)
+        {
+            node.input = card.fields.clone();
+        }
         Ok(node)
     }
 }
@@ -142,7 +152,11 @@ pub struct Cards {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Card {
     pub version: u16,
+    #[serde(default)]
+    pub fields: BTreeMap<String, Field>,
     pub args: BTreeMap<String, Arg>,
+    #[serde(default)]
+    pub output: BTreeMap<String, Field>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,8 +206,82 @@ impl Cards {
             .entry(code.into())
             .or_insert_with(|| Card {
                 version: 1,
+                fields: BTreeMap::new(),
                 args: BTreeMap::new(),
+                output: BTreeMap::new(),
             });
+        self
+    }
+
+    /// 注册能力固定的输入字段。
+    pub fn field(
+        mut self,
+        op: Op,
+        code: impl Into<String>,
+        name: impl Into<String>,
+        kind: impl Into<String>,
+        secret: bool,
+    ) -> Self {
+        self.values
+            .entry(op)
+            .or_default()
+            .entry(code.into())
+            .or_insert_with(|| Card {
+                version: 1,
+                fields: BTreeMap::new(),
+                args: BTreeMap::new(),
+                output: BTreeMap::new(),
+            })
+            .fields
+            .insert(name.into(), Field::new(kind, secret));
+        self
+    }
+
+    /// 注册能力固定但可以省略的输入字段。
+    pub fn optional(
+        mut self,
+        op: Op,
+        code: impl Into<String>,
+        name: impl Into<String>,
+        kind: impl Into<String>,
+        secret: bool,
+    ) -> Self {
+        self.values
+            .entry(op)
+            .or_default()
+            .entry(code.into())
+            .or_insert_with(|| Card {
+                version: 1,
+                fields: BTreeMap::new(),
+                args: BTreeMap::new(),
+                output: BTreeMap::new(),
+            })
+            .fields
+            .insert(name.into(), Field::optional(kind, secret));
+        self
+    }
+
+    /// 注册能力固定的输出字段。
+    pub fn output(
+        mut self,
+        op: Op,
+        code: impl Into<String>,
+        name: impl Into<String>,
+        kind: impl Into<String>,
+        secret: bool,
+    ) -> Self {
+        self.values
+            .entry(op)
+            .or_default()
+            .entry(code.into())
+            .or_insert_with(|| Card {
+                version: 1,
+                fields: BTreeMap::new(),
+                args: BTreeMap::new(),
+                output: BTreeMap::new(),
+            })
+            .output
+            .insert(name.into(), Field::new(kind, secret));
         self
     }
 
@@ -204,7 +292,9 @@ impl Cards {
             .entry(code.into())
             .or_insert_with(|| Card {
                 version: 1,
+                fields: BTreeMap::new(),
                 args: BTreeMap::new(),
+                output: BTreeMap::new(),
             })
             .args
             .extend(fields.into_iter().map(|field| {
@@ -227,7 +317,9 @@ impl Cards {
             .entry(code.into())
             .or_insert_with(|| Card {
                 version,
+                fields: BTreeMap::new(),
                 args: BTreeMap::new(),
+                output: BTreeMap::new(),
             })
             .version = version;
         self
@@ -248,7 +340,9 @@ impl Cards {
             .entry(code.into())
             .or_insert_with(|| Card {
                 version: 1,
+                fields: BTreeMap::new(),
                 args: BTreeMap::new(),
+                output: BTreeMap::new(),
             })
             .args
             .insert(
@@ -274,34 +368,7 @@ impl Cards {
 
     pub fn schema(&self) -> Value {
         let mut operations = serde_json::Map::new();
-        let mut variants = vec![json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string", "minLength": 1 },
-                "type": { "const": "input" },
-                "fields": { "type": "array", "items": { "type": "string" } },
-                "join": { "enum": ["all", "any"] },
-                "limit": { "type": "integer", "minimum": 1 },
-                "once": { "type": "boolean" },
-                "timeout": { "type": "integer", "minimum": 1 },
-                "retries": { "type": "integer", "minimum": 0 },
-                "idempotency": { "type": "string", "minLength": 1 },
-                "edges": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "route": { "type": ["string", "null"] },
-                            "to": { "type": "string", "minLength": 1 }
-                        },
-                        "required": ["to"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["id", "type"],
-            "additionalProperties": false
-        })];
+        let mut variants = Vec::new();
         for (op, cards) in &self.values {
             let values = cards
                 .iter()
@@ -314,6 +381,9 @@ impl Cards {
                     ];
                     if !card.args.is_empty() {
                         required.push(Value::String("args".into()));
+                    }
+                    if !card.fields.is_empty() {
+                        required.push(Value::String("fields".into()));
                     }
                     variants.push(json!({
                         "type": "object",
@@ -334,7 +404,7 @@ impl Cards {
                                     "additionalProperties": false
                                 }
                             },
-                            "fields": { "type": "array", "items": { "type": "string" } },
+                            "fields": self.field_schema_value(card),
                             "join": { "enum": ["all", "any"] },
                             "limit": { "type": "integer", "minimum": 1 },
                             "once": { "type": "boolean" },
@@ -348,7 +418,9 @@ impl Cards {
                     json!({
                         "code": code,
                         "version": card.version,
+                        "fields": card.fields,
                         "args": card.args,
+                        "output": card.output,
                         "schema": self.card_schema_value(card)
                     })
                 })
@@ -401,6 +473,22 @@ impl Cards {
         })
     }
 
+    fn field_schema_value(&self, card: &Card) -> Value {
+        let names = card
+            .fields
+            .keys()
+            .map(|name| Value::String(name.clone()))
+            .collect::<Vec<_>>();
+        let count = names.len();
+        json!({
+            "type": "array",
+            "items": { "enum": names },
+            "minItems": count,
+            "maxItems": count,
+            "uniqueItems": true
+        })
+    }
+
     pub fn validate(&self, config: &PipelineConfig) -> Result<()> {
         if config.start.trim().is_empty() {
             return Err(Error::Internal("Pipeline start node is empty".into()));
@@ -441,9 +529,6 @@ impl Cards {
                 )));
             }
             validate_edges(node)?;
-            if node.op == Op::Input {
-                continue;
-            }
             let code = node.code.as_deref().unwrap_or("");
             if code.trim().is_empty() {
                 return Err(Error::Internal(format!(
@@ -458,6 +543,7 @@ impl Cards {
                 )));
             }
             let card = self.card(node.op, code).expect("supports checked above");
+            validate_fields(node, card, code)?;
             validate_args(node, card, code)?;
         }
         Ok(())
@@ -477,6 +563,20 @@ impl Cards {
                         return Err(Error::Internal(format!(
                             "Invalid pipeline card argument: {:?}/{}",
                             op, code
+                        )));
+                    }
+                }
+                for (name, field) in card.fields.iter().chain(card.output.iter()) {
+                    if name.trim().is_empty() || field.kind.trim().is_empty() {
+                        return Err(Error::Internal(format!(
+                            "Invalid pipeline card field: {:?}/{}",
+                            op, code
+                        )));
+                    }
+                    if !is_kind(field.kind.as_str()) {
+                        return Err(Error::Internal(format!(
+                            "Unsupported pipeline card field type: {:?}/{} -> {}",
+                            op, code, name
                         )));
                     }
                 }
@@ -510,6 +610,18 @@ impl Cards {
         }
         Ok(())
     }
+}
+
+fn validate_fields(node: &NodeConfig, card: &Card, code: &str) -> Result<()> {
+    let expected = card.fields.keys().collect::<BTreeSet<_>>();
+    let actual = node.fields.iter().collect::<BTreeSet<_>>();
+    if expected != actual || actual.len() != node.fields.len() {
+        return Err(Error::Internal(format!(
+            "Pipeline capability fields do not match: {:?}/{}",
+            node.op, code
+        )));
+    }
+    Ok(())
 }
 
 fn op_name(op: Op) -> &'static str {
@@ -623,6 +735,13 @@ fn matches_kind(value: &Value, kind: &str) -> bool {
     }
 }
 
+fn is_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "string" | "number" | "integer" | "boolean" | "object" | "array" | "null" | "any"
+    )
+}
+
 fn node_code(kind: &super::Kind) -> Option<&str> {
     match kind {
         super::Kind::Input => None,
@@ -656,6 +775,7 @@ mod tests {
                 {
                     "id": "input",
                     "type": "input",
+                    "code": "account",
                     "fields": ["username", "password"],
                     "edges": [{"to": "password"}]
                 },
@@ -668,7 +788,10 @@ mod tests {
             ]
         }))
         .unwrap();
-        let cards = Cards::new().arg(Op::Verify, "password", "source", "string", true, false);
+        let cards = Cards::new()
+            .field(Op::Input, "account", "username", "string", false)
+            .field(Op::Input, "account", "password", "string", true)
+            .arg(Op::Verify, "password", "source", "string", true, false);
         let pipeline = config.compile_with(&cards).unwrap();
         let node = pipeline.nodes().find(|node| node.id == "password").unwrap();
         assert_eq!(node.args["source"], "company");
@@ -696,5 +819,50 @@ mod tests {
             }],
         };
         assert!(config.compile_with(&Cards::new()).is_err());
+    }
+
+    #[test]
+    fn rejects_input_fields_outside_the_registered_contract() {
+        let config: PipelineConfig = serde_json::from_value(serde_json::json!({
+            "start": "input",
+            "nodes": [{
+                "id": "input",
+                "type": "input",
+                "code": "account",
+                "fields": ["account", "password", "extra"]
+            }]
+        }))
+        .unwrap();
+        let cards = Cards::new()
+            .field(Op::Input, "account", "account", "string", false)
+            .field(Op::Input, "account", "password", "string", true);
+        assert!(config.compile_with(&cards).is_err());
+    }
+
+    #[test]
+    fn compiles_fixed_input_and_output_fields() {
+        let config: PipelineConfig = serde_json::from_value(serde_json::json!({
+            "start": "input",
+            "nodes": [
+                {
+                    "id": "input",
+                    "type": "input",
+                    "code": "account",
+                    "fields": ["account"]
+                },
+                {
+                    "id": "password",
+                    "type": "verify",
+                    "code": "password"
+                }
+            ]
+        }))
+        .unwrap();
+        let cards = Cards::new()
+            .field(Op::Input, "account", "account", "string", false)
+            .output(Op::Verify, "password", "subject", "string", false);
+        let pipeline = config.compile_with(&cards).unwrap();
+        let node = pipeline.nodes().find(|node| node.id == "password").unwrap();
+        assert_eq!(node.output["subject"].kind, "string");
     }
 }

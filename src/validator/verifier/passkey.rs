@@ -1,6 +1,7 @@
 use crate::error::Result;
 use crate::factor::passkey::Passkey as StoredPasskey;
 use crate::store::Secrets;
+use crate::validator::passkey::{DEFAULT_STATE_LIMIT, state as limit_state};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -12,6 +13,7 @@ use webauthn_rs::prelude::{
 /// Passkey 注册结果和认证结果校验器。
 pub struct Passkey {
     webauthn: Webauthn,
+    state_limit: usize,
 }
 
 impl Passkey {
@@ -24,14 +26,29 @@ impl Passkey {
         let webauthn = builder
             .build()
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
-        Ok(Self { webauthn })
+        Ok(Self {
+            webauthn,
+            state_limit: DEFAULT_STATE_LIMIT,
+        })
+    }
+
+    /// 设置注册和认证状态的最大序列化大小。
+    pub fn limit(mut self, limit: usize) -> Result<Self> {
+        if limit == 0 {
+            return Err(crate::error::Error::WebAuthnError(
+                "Passkey state limit must be greater than zero".into(),
+            ));
+        }
+        self.state_limit = limit;
+        Ok(self)
     }
 
     /// 校验注册结果并转换为调用方可保存的凭证模型。
     pub fn register(&self, input: &str, state: &str) -> Result<StoredPasskey> {
+        let state = limit_state(state.to_string(), self.state_limit)?;
         let input: RegisterPublicKeyCredential = serde_json::from_str(input)
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
-        let state: RegisterState = serde_json::from_str(state)
+        let state: RegisterState = serde_json::from_str(&state)
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
         let RegisterState {
             state,
@@ -96,9 +113,10 @@ impl Passkey {
 
     /// 校验认证结果并返回计数器和最新凭证状态。
     pub fn verify(&self, input: &str, state: &str) -> Result<Auth> {
+        let state = limit_state(state.to_string(), self.state_limit)?;
         let input: PublicKeyCredential = serde_json::from_str(input)
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
-        let state: AuthState = serde_json::from_str(state)
+        let state: AuthState = serde_json::from_str(&state)
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
         let AuthState { state, passkeys } = state;
         let result = self

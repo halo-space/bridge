@@ -60,6 +60,7 @@ fn test_oidc_discovery_matches_supported_flow() {
         discovery.token_endpoint_auth_methods_supported,
         vec!["client_secret_post", "none"]
     );
+    assert_eq!(discovery.code_challenge_methods_supported, vec!["S256"]);
     let json = serde_json::to_string(&discovery).unwrap();
     assert!(!json.contains("userinfo_endpoint"));
     assert!(!json.contains("introspection_endpoint"));
@@ -80,6 +81,7 @@ fn test_oidc_values_generate_and_validate() {
     let (verifier, challenge) = oidc::Pkce::new();
     assert!(oidc::Pkce::check(&verifier, &challenge, Some("S256")).is_ok());
     assert!(oidc::Pkce::check("wrong", &challenge, Some("S256")).is_err());
+    assert!(oidc::Pkce::check(&verifier, &challenge, None).is_err());
     assert!(oidc::Pkce::check("short", "short", Some("plain")).is_err());
 }
 
@@ -296,7 +298,7 @@ fn test_token_issue_and_verify() {
         86400,
     );
     let user = User {
-        id: 10001,
+        subject: "10001".into(),
         username: "admin".into(),
         email: Some("admin@halo.run".into()),
         phone: Some("13800000000".into()),
@@ -352,7 +354,7 @@ fn test_token_issue_and_verify_rs256_and_jwks() {
     );
 
     let user = User {
-        id: 20002,
+        subject: "20002".into(),
         username: "rs256_user".into(),
         email: Some("rs256@halo.run".into()),
         phone: None,
@@ -970,6 +972,20 @@ async fn test_oidc_code_keeps_nonce_and_survives_failed_pkce() {
             .await
             .is_err()
     );
+    let mut missing_method = authorize.clone();
+    missing_method.code_challenge_method = None;
+    assert!(
+        oidc::Flow::validate_authorize_request(&clients, &missing_method)
+            .await
+            .is_err()
+    );
+    let mut plain_method = authorize.clone();
+    plain_method.code_challenge_method = Some("plain".into());
+    assert!(
+        oidc::Flow::validate_authorize_request(&clients, &plain_method)
+            .await
+            .is_err()
+    );
     oidc::Flow::validate_authorize_request(&clients, &authorize)
         .await
         .unwrap();
@@ -1073,7 +1089,7 @@ async fn test_oidc_code_keeps_nonce_and_survives_failed_pkce() {
 }
 
 #[tokio::test]
-async fn test_oidc_refresh_rotates_and_revokes_old_token() {
+async fn test_oidc_refresh_rotates_and_consumes_old_token() {
     let kv = MemSecrets::new();
     let clients = MemClients {
         client: OAuthClient {
@@ -1102,7 +1118,7 @@ async fn test_oidc_refresh_rotates_and_revokes_old_token() {
         refresh_token: Some(refresh.clone()),
     };
 
-    let response = oidc::Flow::exchange_refresh_token(&clients, &service, &kv, &request)
+    let response = oidc::Flow::refresh_token(&clients, &service, &kv, &request)
         .await
         .unwrap();
     let next_refresh = response.refresh_token.clone().unwrap();
@@ -1110,11 +1126,11 @@ async fn test_oidc_refresh_rotates_and_revokes_old_token() {
     assert_eq!(response.expires_in, 60);
     assert!(response.id_token.is_some());
     assert_ne!(refresh, next_refresh);
-    assert!(oidc::Flow::is_token_revoked(&kv, &refresh).await.unwrap());
+    assert!(!oidc::Flow::is_token_revoked(&kv, &refresh).await.unwrap());
     let keys = kv.data.lock().unwrap().keys().cloned().collect::<Vec<_>>();
     assert!(keys.iter().all(|key| !key.contains(&refresh)));
     assert!(
-        oidc::Flow::exchange_refresh_token(&clients, &service, &kv, &request)
+        oidc::Flow::refresh_token(&clients, &service, &kv, &request)
             .await
             .is_err()
     );
@@ -1154,8 +1170,8 @@ async fn test_oidc_refresh_rotation_allows_one_concurrent_consumer() {
         refresh_token: Some(refresh),
     };
     let (left, right) = tokio::join!(
-        oidc::Flow::exchange_refresh_token(&clients, &service, &kv, &request),
-        oidc::Flow::exchange_refresh_token(&clients, &service, &other, &request),
+        oidc::Flow::refresh_token(&clients, &service, &kv, &request),
+        oidc::Flow::refresh_token(&clients, &service, &other, &request),
     );
     assert_eq!(left.is_ok() as u8 + right.is_ok() as u8, 1);
 }
@@ -1286,7 +1302,7 @@ fn test_custom_claims_token_injection() {
     let service =
         halo::token::Token::new("my-32-byte-secret-key-1234567890", "halo-idp", 3600, 86400);
     let user = User {
-        id: 20001,
+        subject: "20001".into(),
         username: "developer".into(),
         email: Some("dev@halo.run".into()),
         phone: None,

@@ -158,7 +158,7 @@ impl Flow {
         req: &TokenRequest,
     ) -> Result<TokenResponse> {
         if req.grant_type == "refresh_token" {
-            return Self::exchange_refresh_token(client_store, token, kv, req).await;
+            return Self::refresh_token(client_store, token, kv, req).await;
         }
 
         let auth_code = Self::exchange_code(client_store, kv, req).await?;
