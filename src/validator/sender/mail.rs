@@ -215,7 +215,8 @@ impl SmtpSender {
         };
 
         let expire_mins = (ttl_secs / 60).max(1);
-        let subject = format!("【Halo Space】{}动态验证码：{}", scene_label, code);
+        // 验证码只放在邮件正文。主题会进入 SMTP、网关和邮件客户端日志，不能携带认证材料。
+        let subject = format!("【Halo Space】{}动态验证码", scene_label);
 
         let html = format!(
             r##"<!DOCTYPE html>
@@ -386,5 +387,40 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn code_is_not_written_to_mail_subject() {
+        use std::sync::{Arc, Mutex};
+
+        let subject = Arc::new(Mutex::new(None));
+        let captured = subject.clone();
+        struct Capture(Arc<Mutex<Option<String>>>);
+        impl Sender for Capture {
+            fn send<'a>(
+                &'a self,
+                _to: &'a str,
+                subject: &'a str,
+                _html: &'a str,
+                _text: Option<&'a str>,
+            ) -> BoxFuture<'a> {
+                *self.0.lock().expect("capture lock") = Some(subject.to_string());
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let sender = SmtpSender::with(
+            SmtpConfig {
+                enabled: true,
+                ..SmtpConfig::default()
+            },
+            Capture(captured),
+        );
+        sender
+            .send_code("test@example.com", "997306", "login", 300)
+            .await
+            .unwrap();
+        let subject = subject.lock().expect("capture lock").clone().unwrap();
+        assert!(!subject.contains("997306"));
     }
 }

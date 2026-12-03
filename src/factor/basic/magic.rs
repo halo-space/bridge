@@ -79,6 +79,11 @@ pub(crate) fn issue(
     if email.trim().is_empty() {
         return Err(Error::MagicLinkError("Email cannot be empty".to_string()));
     }
+    if config.ttl_seconds == 0 {
+        return Err(Error::MagicLinkError(
+            "Magic link TTL must be positive".into(),
+        ));
+    }
 
     let now = now();
     let payload = MagicLinkPayload {
@@ -88,7 +93,9 @@ pub(crate) fn issue(
         action: action.to_string(),
         redirect_to: redirect_to.map(str::to_string),
         iat: now,
-        exp: now + config.ttl_seconds,
+        exp: now
+            .checked_add(config.ttl_seconds)
+            .ok_or_else(|| Error::MagicLinkError("Magic link TTL is too large".into()))?,
     };
     let payload_json = serde_json::to_string(&payload)
         .map_err(|e| Error::MagicLinkError(format!("Serialize payload failed: {e}")))?;
@@ -138,7 +145,7 @@ pub(crate) fn verify(config: &MagicLinkConfig, token: &str) -> Result<MagicLinkP
         .map_err(|_| Error::MagicLinkError("Invalid base64 in payload".into()))?;
     let payload: MagicLinkPayload = serde_json::from_slice(&payload_bytes)
         .map_err(|e| Error::MagicLinkError(format!("Invalid magic token payload: {e}")))?;
-    if now() > payload.exp {
+    if now() >= payload.exp {
         return Err(Error::MagicLinkError("Magic link has expired".into()));
     }
     Ok(payload)

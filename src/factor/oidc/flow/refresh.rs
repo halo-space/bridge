@@ -74,7 +74,7 @@ impl Flow {
         };
 
         // 最后原子占用旧 Token，保证并发请求只有一个成功。
-        let remaining = (claims.exp - crate::pkg::time::now()).max(1) as u64;
+        let remaining = claims.exp.saturating_sub(crate::pkg::time::now()).max(1) as u64;
         let key = crate::token::refresh_key(refresh_token);
         if !kv
             .claim(&key, &Uuid::new_v4().to_string(), remaining)

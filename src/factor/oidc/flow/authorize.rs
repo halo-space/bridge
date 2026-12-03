@@ -72,10 +72,12 @@ impl Flow {
             return Err(Error::InvalidPkce);
         }
 
-        if let Some(method) = req.code_challenge_method.as_deref()
-            && method != "S256"
-        {
-            return Err(Error::InvalidPkce);
+        match (
+            req.code_challenge.as_deref(),
+            req.code_challenge_method.as_deref(),
+        ) {
+            (Some(_), Some("S256")) | (None, None) => {}
+            _ => return Err(Error::InvalidPkce),
         }
 
         Ok(client)

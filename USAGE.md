@@ -896,7 +896,7 @@ let profile = provider
 let identity = profile.identity();
 ```
 
-bridge 的授权码流程只接受 `S256`。调用方必须保存 `Pkce::new()` 返回的 verifier，在授权地址中提交对应 challenge，并在换 Token 时提交原始 verifier。缺少 `code_challenge_method` 或使用 `plain` 都会被拒绝；机密客户端可以不启用 PKCE，但一旦提交 PKCE 参数也必须使用 `S256`。
+bridge 的授权码流程和外部 OIDC Provider 授权地址都只接受成对的 `code_challenge` 与 `code_challenge_method=S256`。调用方必须保存 `Pkce::new()` 返回的 verifier，在授权地址中提交对应 challenge，并在换 Token 时提交原始 verifier。缺少 `code_challenge_method` 或使用 `plain` 都会被拒绝；机密客户端可以不启用 PKCE，但一旦提交 PKCE 参数也必须使用 `S256`。
 
 这段代码不会创建本地用户，也不会保存第三方 access token。`profile.identity()` 只返回 `Identity { provider, subject, ... }`；调用方决定是否绑定已有账号、创建业务账号、要求二次验证或建立 Session。Provider 只接受 RS256 且要求 Discovery 返回的 `issuer`、`kid`、`audience`、有效期和 nonce 全部匹配。
 

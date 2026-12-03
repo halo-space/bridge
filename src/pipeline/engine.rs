@@ -209,11 +209,75 @@ impl Pipeline {
             || run.visits.keys().any(|id| !known(id))
             || run.attempts.keys().any(|id| !known(id))
             || run.payloads.keys().any(|id| !known(id))
+            || run.context.evidence.iter().any(|item| !known(&item.node))
             || run.denied.as_ref().is_some_and(|(id, _)| !known(id))
         {
             return Err(Error::AuthFailed(
                 "Pipeline Run contains an unknown node".into(),
             ));
+        }
+        if run
+            .current
+            .as_ref()
+            .is_some_and(|id| run.completed.contains(id))
+            || run.ready.iter().any(|id| run.completed.contains(id))
+            || run.completed.iter().any(|id| !run.activated.contains(id))
+            || run
+                .current
+                .as_ref()
+                .is_some_and(|id| !run.activated.contains(id))
+            || run.ready.iter().any(|id| !run.activated.contains(id))
+            || run.payloads.keys().any(|id| !run.activated.contains(id))
+            || run.submitted.iter().any(|id| {
+                !run.activated.contains(id)
+                    || self
+                        .nodes
+                        .get(id)
+                        .is_some_and(|node| !matches!(&node.kind, Kind::Input | Kind::Verify(_)))
+            })
+        {
+            return Err(Error::AuthFailed(
+                "Pipeline Run contains inconsistent node state".into(),
+            ));
+        }
+        for (target, sources) in run.arrived.iter().chain(run.failed.iter()) {
+            if sources.iter().any(|source| {
+                !self
+                    .nodes
+                    .get(source)
+                    .is_some_and(|node| node.edges.iter().any(|edge| edge.to == target.as_str()))
+            }) {
+                return Err(Error::AuthFailed(
+                    "Pipeline Run contains an invalid branch source".into(),
+                ));
+            }
+        }
+        for (node_id, visits) in &run.visits {
+            let bound = self
+                .nodes
+                .get(node_id)
+                .and_then(|node| node.limit)
+                .unwrap_or(self.max_steps);
+            if *visits == 0 || *visits > bound {
+                return Err(Error::AuthFailed(
+                    "Pipeline Run contains an invalid node visit count".into(),
+                ));
+            }
+        }
+        if run
+            .attempts
+            .values()
+            .any(|attempts| *attempts > self.max_steps)
+        {
+            return Err(Error::AuthFailed(
+                "Pipeline Run contains an invalid attempt count".into(),
+            ));
+        }
+        for value in run.payloads.values() {
+            check_value(value, 0)?;
+        }
+        for effect in run.effects.values() {
+            check_value(&effect.data, 0)?;
         }
         Ok(run)
     }
@@ -258,7 +322,7 @@ impl Pipeline {
                         "Pipeline node does not accept input: {current}"
                     )));
                 }
-                if matches!(node.kind, Kind::Input) {
+                if matches!(node.kind, Kind::Input | Kind::Verify(_)) {
                     validate_input(&node.input, &data)?;
                 }
                 run.steps = run.steps.saturating_add(1);
@@ -1764,6 +1828,27 @@ mod tests {
             Progress::Done
         );
         assert!(serde_json::to_string(&run).is_ok());
+    }
+
+    #[test]
+    fn validates_fields_for_verify_nodes() {
+        let mut verify = Node::verify("verify", "captcha");
+        verify
+            .input
+            .insert("code".into(), Field::new("string", true));
+        let pipeline = Pipeline::new("verify", vec![verify]);
+        let (mut run, _) = pipeline.start(Context::default()).unwrap();
+        let error = pipeline
+            .resume(
+                &mut run,
+                Event::Input {
+                    node: "verify".into(),
+                    data: serde_json::json!({"code": "123456", "extra": true}),
+                    at: 1,
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("fields do not match"));
     }
 
     #[tokio::test]

@@ -132,6 +132,12 @@ impl Token {
         }
         let custom_claims = validate_custom(custom_claims)?;
         let now = crate::pkg::time::now();
+        let access_exp = now
+            .checked_add(self.access_token_ttl)
+            .ok_or_else(|| Error::TokenError("Access token TTL is too large".into()))?;
+        let refresh_exp = now
+            .checked_add(self.refresh_token_ttl)
+            .ok_or_else(|| Error::TokenError("Refresh token TTL is too large".into()))?;
         let username = username.unwrap_or(subject).to_string();
 
         // 1. Access Token（携带身份载荷和自定义扩展字段）
@@ -140,7 +146,7 @@ impl Token {
             sub: subject.to_string(),
             iss: self.issuer.clone(),
             aud: audience.clone(),
-            exp: now + self.access_token_ttl,
+            exp: access_exp,
             iat: now,
             nbf: now,
             jti: uuid::Uuid::new_v4().to_string(),
@@ -155,7 +161,7 @@ impl Token {
             sub: subject.to_string(),
             iss: self.issuer.clone(),
             aud: audience,
-            exp: now + self.refresh_token_ttl,
+            exp: refresh_exp,
             iat: now,
             nbf: now,
             jti: uuid::Uuid::new_v4().to_string(),
@@ -245,6 +251,9 @@ impl Token {
             return Err(Error::TokenError("Token subject cannot be empty".into()));
         }
         let now = crate::pkg::time::now();
+        let expires_at = now
+            .checked_add(self.access_token_ttl)
+            .ok_or_else(|| Error::TokenError("ID token TTL is too large".into()))?;
         let mut custom = serde_json::Map::new();
         if let Some(nonce) = nonce {
             custom.insert("nonce".into(), serde_json::Value::String(nonce));
@@ -254,7 +263,7 @@ impl Token {
             sub: subject.to_string(),
             iss: self.issuer.clone(),
             aud: Some(audience),
-            exp: now + self.access_token_ttl,
+            exp: expires_at,
             iat: now,
             nbf: now,
             jti: uuid::Uuid::new_v4().to_string(),

@@ -48,6 +48,11 @@ impl Code {
     }
 
     pub async fn issue<K: Secrets>(kv: &K, key: &str, ttl: u64, digits: usize) -> Result<String> {
+        if ttl == 0 {
+            return Err(crate::error::Error::AuthFailed(
+                "Verification code TTL must be positive".into(),
+            ));
+        }
         let code = Self::code(digits);
         kv.set(key, &code, ttl).await?;
         Ok(code)

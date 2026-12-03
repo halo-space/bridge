@@ -50,6 +50,10 @@ impl Provider {
         code_challenge: Option<&str>,
         code_challenge_method: Option<&str>,
     ) -> Result<String> {
+        match (code_challenge, code_challenge_method) {
+            (Some(_), Some("S256")) | (None, None) => {}
+            _ => return Err(Error::InvalidPkce),
+        }
         let endpoint = self
             .config
             .authorization_endpoint
@@ -151,6 +155,15 @@ impl Provider {
         validation.validate_exp = true;
         let data = decode::<Value>(token, &decoding, &validation)
             .map_err(|error| Error::OAuthError(format!("Invalid OIDC ID token: {error}")))?;
+        if let Some(audience) = data.claims.get("aud").and_then(Value::as_array)
+            && audience.len() > 1
+            && data.claims.get("azp").and_then(Value::as_str)
+                != Some(self.config.client_id.as_str())
+        {
+            return Err(Error::OAuthError(
+                "OIDC ID token is missing a valid azp claim".into(),
+            ));
+        }
         if let Some(expected) = nonce
             && data.claims.get("nonce").and_then(Value::as_str) != Some(expected)
         {

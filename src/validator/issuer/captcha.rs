@@ -21,7 +21,9 @@ impl Default for Captcha {
 
 impl Captcha {
     pub fn new(ttl_seconds: u64) -> Self {
-        Self { ttl_seconds }
+        Self {
+            ttl_seconds: ttl_seconds.max(1),
+        }
     }
 
     pub async fn issue<K: Secrets>(

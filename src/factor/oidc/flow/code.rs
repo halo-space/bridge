@@ -40,8 +40,19 @@ impl Flow {
         nonce: Option<String>,
         ttl: u64,
     ) -> Result<String> {
+        match (code_challenge.as_deref(), code_challenge_method.as_deref()) {
+            (Some(_), Some("S256")) | (None, None) => {}
+            _ => return Err(Error::InvalidPkce),
+        }
+        if ttl == 0 || ttl > i64::MAX as u64 {
+            return Err(Error::TokenError(
+                "Authorization code TTL must be between 1 and i64::MAX seconds".into(),
+            ));
+        }
         let code = format!("code_{}", uuid::Uuid::new_v4().simple());
-        let expires_at = crate::pkg::time::now() + (ttl as i64);
+        let expires_at = crate::pkg::time::now()
+            .checked_add(ttl as i64)
+            .ok_or_else(|| Error::TokenError("Authorization code TTL is too large".into()))?;
 
         let auth_code = AuthCode {
             code: code.clone(),
@@ -139,7 +150,7 @@ impl Flow {
                 challenge,
                 auth_code.code_challenge_method.as_deref(),
             )?;
-        } else if client.is_public {
+        } else if client.is_public || auth_code.code_challenge_method.is_some() {
             return Err(Error::InvalidPkce);
         }
 

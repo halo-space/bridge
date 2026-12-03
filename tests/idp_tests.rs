@@ -332,6 +332,13 @@ fn test_token_issue_and_verify() {
             .verify_id(&id_token, "client", Some("wrong"))
             .is_err()
     );
+    let overflow = token::Token::new(
+        "my-super-secret-key-that-is-long-enough-32bytes",
+        "halo-idp",
+        i64::MAX,
+        i64::MAX,
+    );
+    assert!(overflow.issue_tokens(&user, None).is_err());
 }
 
 #[test]
@@ -474,6 +481,28 @@ fn external_oidc_authorize_and_id_token_validation() {
     assert!(url.contains("response_type=code"));
     assert!(url.contains("state=state-1"));
     assert!(url.contains("nonce=nonce-1"));
+    assert!(
+        provider
+            .authorize_url(
+                "state-1",
+                "https://app.example/callback",
+                None,
+                Some(&challenge),
+                None,
+            )
+            .is_err()
+    );
+    assert!(
+        provider
+            .authorize_url(
+                "state-1",
+                "https://app.example/callback",
+                None,
+                Some(&challenge),
+                Some("plain"),
+            )
+            .is_err()
+    );
 
     let mut rng = rand::rng();
     let private = sad_rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
@@ -532,6 +561,19 @@ fn external_oidc_authorize_and_id_token_validation() {
         provider
             .verify_id(&sign(&wrong_audience), &discovery, Some("nonce-1"))
             .is_err()
+    );
+    let mut multiple_audience = claims.clone();
+    multiple_audience["aud"] = serde_json::json!(["client", "other-client"]);
+    assert!(
+        provider
+            .verify_id(&sign(&multiple_audience), &discovery, Some("nonce-1"))
+            .is_err()
+    );
+    multiple_audience["azp"] = serde_json::json!("client");
+    assert!(
+        provider
+            .verify_id(&sign(&multiple_audience), &discovery, Some("nonce-1"))
+            .is_ok()
     );
     let mut wrong_issuer = claims.clone();
     wrong_issuer["iss"] = serde_json::json!("https://evil.example");
@@ -907,6 +949,13 @@ async fn test_magic_link_single_use() {
         .unwrap();
     assert_eq!(first.email, "user@example.com");
     assert!(VerifyMagic::take(config, &kv, &token).await.is_err());
+
+    let overflow = MagicLinkConfig {
+        base_url: "https://auth.halo.local/magic".into(),
+        signing_secret: "a-long-test-secret-for-magic-links".into(),
+        ttl_seconds: u64::MAX,
+    };
+    assert!(IssueMagic::issue(overflow, "user@example.com", None, "login").is_err());
 }
 
 #[tokio::test]
@@ -948,6 +997,21 @@ async fn test_oidc_code_keeps_nonce_and_survives_failed_pkce() {
     )
     .await
     .unwrap();
+    assert!(
+        oidc::Flow::issue_code_with_nonce(
+            &kv,
+            "web",
+            Identity::new("local", "subject-key"),
+            &authorize.redirect_uri,
+            "openid",
+            Some("challenge".into()),
+            None,
+            None,
+            60,
+        )
+        .await
+        .is_err()
+    );
     let stored_keys = kv.data.lock().unwrap().keys().cloned().collect::<Vec<_>>();
     assert!(stored_keys.iter().any(|key| key.starts_with("code:")));
     assert!(stored_keys.iter().all(|key| !key.contains(&issued_code)));
@@ -976,6 +1040,16 @@ async fn test_oidc_code_keeps_nonce_and_survives_failed_pkce() {
     missing_method.code_challenge_method = None;
     assert!(
         oidc::Flow::validate_authorize_request(&clients, &missing_method)
+            .await
+            .is_err()
+    );
+    let mut confidential = MemClients {
+        client: clients.client.clone(),
+    };
+    confidential.client.is_public = false;
+    confidential.client.client_secret = Some("secret".into());
+    assert!(
+        oidc::Flow::validate_authorize_request(&confidential, &missing_method)
             .await
             .is_err()
     );

@@ -165,7 +165,7 @@ OIDC 相关代码位于 `factor/oidc`：
 - `flow.rs` 负责第三方登录授权码、回调地址、刷新 Token 等流程检查
 - `state`、`nonce` 和 PKCE 用来防止伪造回调和重复提交
 - `server.rs` 提供协议发现、撤销和响应数据结构
-- `provider/` 构造第三方授权地址，读取 Discovery/JWKS，校验 ID Token，并把外部身份源返回的信息转换成统一的 `Identity`
+- `provider/` 构造第三方授权地址，读取 Discovery/JWKS，校验 ID Token，并把外部身份源返回的信息转换成统一的 `Identity`；授权地址中的 PKCE 只接受成对的 `code_challenge` 与 `S256`
 - 用户、客户端和业务数据由调用方提供，Bridge 不创建业务用户
 
 服务端 `Discovery` 只声明当前实现的 Authorization Code、PKCE、JWKS 和撤销能力，PKCE 只接受 `S256`。外部 Provider 使用 `factor::oidc::Config` 和 `factor::oidc::Provider`；调用方保存 state、nonce、PKCE verifier，并在回调时把验证后的 `Identity` 交给自己的账号绑定或登录流程。
