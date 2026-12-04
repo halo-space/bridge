@@ -35,6 +35,9 @@ fn base32_encode(data: &[u8]) -> String {
 }
 
 fn base32_decode(encoded: &str) -> Result<Vec<u8>> {
+    if encoded.trim().is_empty() {
+        return Err(Error::AuthFailed("TOTP secret cannot be empty".into()));
+    }
     let mut result = Vec::new();
     let mut buffer: u64 = 0;
     let mut bits_left = 0;

@@ -116,9 +116,10 @@ impl RiskEngine {
 
         // 1. 连续失败登录惩罚
         if ctx.consecutive_failed_attempts > 0 {
-            let fail_score =
-                ctx.consecutive_failed_attempts * (self.config.weight_per_failure as u32);
-            score += fail_score;
+            let fail_score = ctx
+                .consecutive_failed_attempts
+                .saturating_mul(self.config.weight_per_failure as u32);
+            score = score.saturating_add(fail_score);
             factors.push(format!(
                 "CONSECUTIVE_FAILURES: count={}, +{}pts",
                 ctx.consecutive_failed_attempts, fail_score
@@ -157,10 +158,10 @@ impl RiskEngine {
             history.last_login_at,
         ) && curr_country != last_country
         {
-            let diff_secs = (ctx.timestamp - last_time).abs();
+            let diff_secs = ctx.timestamp.abs_diff(last_time);
             // 若相隔少于 2 小时 (7200秒)
             if diff_secs < 7200 {
-                score += self.config.weight_impossible_travel as u32;
+                score = score.saturating_add(self.config.weight_impossible_travel as u32);
                 factors.push(format!(
                     "IMPOSSIBLE_TRAVEL: from {} to {} in {}s, +{}pts",
                     last_country, curr_country, diff_secs, self.config.weight_impossible_travel
@@ -266,5 +267,26 @@ mod tests {
         let res = engine.evaluate(&ctx, &history);
         assert_eq!(res.decision, RiskDecision::Block);
         assert_eq!(res.score, 95);
+    }
+
+    #[test]
+    fn saturates_extreme_failure_scores() {
+        let engine = RiskEngine::new(RiskConfig {
+            weight_per_failure: u8::MAX,
+            ..RiskConfig::default()
+        });
+        let result = engine.evaluate(
+            &RiskContext {
+                client_ip: "1.1.1.1".into(),
+                user_agent: "test".into(),
+                geo_country: None,
+                geo_city: None,
+                timestamp: 1,
+                consecutive_failed_attempts: u32::MAX,
+            },
+            &UserHistory::default(),
+        );
+        assert_eq!(result.score, 100);
+        assert_eq!(result.decision, RiskDecision::Block);
     }
 }

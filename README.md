@@ -78,7 +78,7 @@ Bridge 不保存业务用户，也不执行账号绑定。Provider 只把第三�
 | LDAP | 已实现 | 服务账号绑定、用户搜索、密码绑定、Identity 输出 |
 | SAML | 已实现 | 企业单点登录、签名检查、时间检查和防重复使用；校验时需要调用方提供原子重放缓存 |
 | 企业微信、钉钉 | 已实现 | 授权码交换和 Identity 输出 |
-| OIDC Authorization Code | 已实现 | 授权码、PKCE、state、nonce、客户端校验、统一 Identity、TokenResponse、ID Token、Refresh Token 轮换和撤销校验 |
+| OIDC Authorization Code | 已实现 | 授权码、PKCE、state、nonce、客户端校验、统一 Identity、TokenResponse、ID Token、Refresh Token 单次轮换、绝对有效期和撤销校验 |
 | UserInfo、Introspection、隐式授权 | 边界已确定 | Bridge 不维护业务用户；应用层可以用 Token 校验结果自行返回用户信息；只支持授权码 + PKCE |
 | Passkey / WebAuthn | 已实现 | 注册、登录、设备状态和计数器更新；凭证和短期认证状态由调用方保存，bridge 默认限制单个 state 为 256 KiB |
 | Device | 已实现 | RSA-SHA256 nonce 证明、启停、时间窗口和 `Devices` 存储契约 |

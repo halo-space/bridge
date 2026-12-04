@@ -56,14 +56,17 @@ impl Wecom {
         let http = crate::pkg::http::client(self.timeout)?;
 
         // 1. 获取 access_token
-        let token_url = format!(
-            "{}/cgi-bin/gettoken?corpid={}&corpsecret={}",
-            self.api.trim_end_matches('/'),
-            self.config.corp_id,
-            self.config.corp_secret
-        );
+        let mut token_url = Url::parse(&format!(
+            "{}/cgi-bin/gettoken",
+            self.api.trim_end_matches('/')
+        ))
+        .map_err(|error| Error::OAuthError(format!("Invalid WeCom API endpoint: {error}")))?;
+        token_url
+            .query_pairs_mut()
+            .append_pair("corpid", &self.config.corp_id)
+            .append_pair("corpsecret", &self.config.corp_secret);
         let token_resp = http
-            .get(&token_url)
+            .get(token_url)
             .send()
             .await
             .map_err(|e| crate::pkg::http::provider(e, "WeCom access_token network error"))?;
@@ -84,14 +87,17 @@ impl Wecom {
         })?;
 
         // 2. 根据 code 获取 user_info
-        let user_url = format!(
-            "{}/cgi-bin/auth/getuserinfo?access_token={}&code={}",
-            self.api.trim_end_matches('/'),
-            access_token,
-            code
-        );
+        let mut user_url = Url::parse(&format!(
+            "{}/cgi-bin/auth/getuserinfo",
+            self.api.trim_end_matches('/')
+        ))
+        .map_err(|error| Error::OAuthError(format!("Invalid WeCom API endpoint: {error}")))?;
+        user_url
+            .query_pairs_mut()
+            .append_pair("access_token", access_token)
+            .append_pair("code", code);
         let user_resp = http
-            .get(&user_url)
+            .get(user_url)
             .send()
             .await
             .map_err(|e| crate::pkg::http::provider(e, "WeCom user_info network error"))?;

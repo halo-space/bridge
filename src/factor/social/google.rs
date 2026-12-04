@@ -15,6 +15,7 @@ pub struct GoogleConfig {
 pub struct Google {
     config: GoogleConfig,
     auth: String,
+    authorize: String,
     userinfo: String,
     timeout: Duration,
 }
@@ -24,6 +25,7 @@ impl Google {
         Self {
             config,
             auth: "https://oauth2.googleapis.com".into(),
+            authorize: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             userinfo: "https://openidconnect.googleapis.com/v1/userinfo".into(),
             timeout: crate::pkg::http::DEFAULT_TIMEOUT,
         }
@@ -31,6 +33,11 @@ impl Google {
 
     pub fn auth(mut self, endpoint: impl Into<String>) -> Self {
         self.auth = endpoint.into();
+        self
+    }
+
+    pub fn authorize(mut self, endpoint: impl Into<String>) -> Self {
+        self.authorize = endpoint.into();
         self
     }
 
@@ -46,8 +53,7 @@ impl Google {
 
     /// 构造 Google OAuth2 授权跳转链接
     pub fn authorize_url(&self, state: &str, redirect_uri: &str) -> Result<String> {
-        let mut u = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
-            .map_err(|e| Error::Internal(e.to_string()))?;
+        let mut u = Url::parse(&self.authorize).map_err(|e| Error::Internal(e.to_string()))?;
 
         let scope = self
             .config

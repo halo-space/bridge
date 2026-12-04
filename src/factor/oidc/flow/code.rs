@@ -76,6 +76,21 @@ impl Flow {
         kv: &K,
         req: &TokenRequest,
     ) -> Result<AuthCode> {
+        let (auth_code, key, val) = Self::read_code(client_store, kv, req).await?;
+        if !kv.take_if(&key, &val).await? {
+            return Err(Error::InvalidCode);
+        }
+        Ok(auth_code)
+    }
+
+    /// 读取并完整校验授权码，但暂不消费。
+    ///
+    /// Token 签发流程使用这个入口，只有在完整响应构造成功后才消费授权码。
+    async fn read_code<CS: Clients, K: Secrets>(
+        client_store: &CS,
+        kv: &K,
+        req: &TokenRequest,
+    ) -> Result<(AuthCode, String, String)> {
         let code_str = req.code.as_deref().ok_or(Error::InvalidCode)?;
 
         if req.grant_type != "authorization_code" {
@@ -154,11 +169,7 @@ impl Flow {
             return Err(Error::InvalidPkce);
         }
 
-        if !kv.take_if(&key, &val).await? {
-            return Err(Error::InvalidCode);
-        }
-
-        Ok(auth_code)
+        Ok((auth_code, key, val))
     }
 
     /// 将授权码或 Refresh Token 兑换为标准 OIDC TokenResponse。
@@ -172,7 +183,7 @@ impl Flow {
             return Self::refresh_token(client_store, token, kv, req).await;
         }
 
-        let auth_code = Self::exchange_code(client_store, kv, req).await?;
+        let (auth_code, key, val) = Self::read_code(client_store, kv, req).await?;
         let client = client_store
             .find_client(&req.client_id)
             .await?
@@ -212,6 +223,9 @@ impl Flow {
         } else {
             None
         };
+        if !kv.take_if(&key, &val).await? {
+            return Err(Error::InvalidCode);
+        }
         Ok(TokenResponse {
             access_token,
             token_type: "Bearer".into(),

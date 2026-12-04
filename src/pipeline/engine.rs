@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const DEFAULT_MAX_STEPS: u32 = 128;
+const MAX_RUN_BYTES: usize = 512 * 1024;
+const MAX_RUN_ITEMS: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pipeline {
@@ -180,8 +182,30 @@ impl Pipeline {
     /// 设置 TTL，并在恢复后继续按本方法返回的 Run 执行。
     pub fn restore(&self, bytes: &[u8], now: i64) -> Result<Run> {
         self.validate()?;
+        if bytes.len() > MAX_RUN_BYTES {
+            return Err(Error::AuthFailed("Pipeline Run is too large".into()));
+        }
         let run: Run = serde_json::from_slice(bytes)
             .map_err(|error| Error::AuthFailed(format!("Invalid Pipeline Run: {error}")))?;
+        if run.run_id.len() > 128
+            || run.ready.len() > MAX_RUN_ITEMS
+            || run.cancelled.len() > MAX_RUN_ITEMS
+            || run.activated.len() > MAX_RUN_ITEMS
+            || run.completed.len() > MAX_RUN_ITEMS
+            || run.arrived.len() > MAX_RUN_ITEMS
+            || run.failed.len() > MAX_RUN_ITEMS
+            || run.visits.len() > MAX_RUN_ITEMS
+            || run.attempts.len() > MAX_RUN_ITEMS
+            || run.submitted.len() > MAX_RUN_ITEMS
+            || run.payloads.len() > MAX_RUN_ITEMS
+            || run.effects.len() > MAX_RUN_ITEMS
+            || run.context.data.len() > MAX_RUN_ITEMS
+            || run.context.evidence.len() > MAX_RUN_ITEMS
+        {
+            return Err(Error::AuthFailed(
+                "Pipeline Run contains too many items".into(),
+            ));
+        }
         if run.pipeline_version != self.config_version || run.pipeline_hash != self.config_hash {
             return Err(Error::AuthFailed("Pipeline version mismatch".into()));
         }
@@ -679,6 +703,10 @@ impl Pipeline {
         runner: &R,
         effects: &E,
     ) -> Result<Progress> {
+        self.validate()?;
+        if run.pipeline_version != self.config_version || run.pipeline_hash != self.config_hash {
+            return Err(Error::AuthFailed("Pipeline version mismatch".into()));
+        }
         if run.run_id.is_empty() {
             run.run_id = Uuid::new_v4().to_string();
         }
@@ -787,25 +815,57 @@ impl Pipeline {
                 identity,
                 at,
             } => {
+                let event = Event::Pass {
+                    node: node_id.clone(),
+                    routes,
+                    data,
+                    identity,
+                    at,
+                };
+                if lease.is_some() {
+                    // 先在副本上完整应用事件。路由、身份、步数、数据大小和汇聚
+                    // 状态都通过后，才允许外部存储把 Effect 标记为完成。
+                    let mut preview = run.clone();
+                    let preview_progress = self.apply(&mut preview, event.clone());
+                    let preview_progress = match preview_progress {
+                        Ok(progress) => progress,
+                        Err(error) => {
+                            if let Some(lease) = lease.as_deref() {
+                                effects.cancel(&key, lease).await?;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    if matches!(preview_progress, Progress::Deny { .. }) {
+                        if let Some(lease) = lease.as_deref() {
+                            effects.cancel(&key, lease).await?;
+                        }
+                        return self.apply(run, event);
+                    }
+                }
                 if let Some(lease) = lease.as_deref() {
+                    let Event::Pass {
+                        routes,
+                        data,
+                        identity,
+                        at,
+                        ..
+                    } = &event
+                    else {
+                        unreachable!()
+                    };
                     let effect = Effect {
                         routes: routes.clone(),
                         data: data.clone(),
                         identity: identity.clone(),
-                        at,
+                        at: *at,
                     };
                     if let Err(error) = effects.complete(&key, lease, effect).await {
                         effects.cancel(&key, lease).await?;
                         return Err(error);
                     }
                 }
-                Event::Pass {
-                    node: node_id,
-                    routes,
-                    data,
-                    identity,
-                    at,
-                }
+                event
             }
             Output::Fail { reason, retry } => {
                 if let Some(lease) = lease.as_deref() {
@@ -2122,6 +2182,64 @@ mod tests {
             effects.completed.lock().unwrap().as_deref(),
             Some("lease-1")
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct InvalidRouteEffects {
+        completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Effects for InvalidRouteEffects {
+        async fn begin(&self, _key: &str, _timeout: u64) -> Result<Claim> {
+            Ok(Claim::New {
+                lease: "lease-1".into(),
+            })
+        }
+
+        async fn complete(&self, _key: &str, _lease: &str, _effect: Effect) -> Result<()> {
+            self.completed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+
+        async fn cancel(&self, _key: &str, _lease: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct InvalidRoute;
+
+    impl Runner for InvalidRoute {
+        async fn run(&self, _node: &Node, _context: &Context) -> Result<Output> {
+            Ok(Output::Pass {
+                routes: vec!["missing".into()],
+                data: Value::Null,
+                identity: None,
+                at: 1,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn validates_effect_before_marking_it_complete() {
+        let pipeline = Pipeline::new(
+            "audit",
+            vec![
+                Node::effect("audit", "audit")
+                    .once(true)
+                    .edge(Some("ok"), "done"),
+                Node::effect("done", "done"),
+            ],
+        );
+        let (mut run, _) = pipeline.start(Context::default()).unwrap();
+        let effects = InvalidRouteEffects::default();
+        assert!(
+            pipeline
+                .execute_with(&mut run, &InvalidRoute, &effects)
+                .await
+                .is_err()
+        );
+        assert!(!effects.completed.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[tokio::test]

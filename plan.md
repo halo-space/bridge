@@ -5,6 +5,18 @@
 
 ## 本次收口记录
 
+### C. 深度审计收口
+
+- [x] Pipeline 在保存 Effect 完成记录前校验路由、身份、步数和输出大小，非法结果不会留下已完成的 Effect。
+- [x] OIDC 授权码先完成客户端和协议校验，TokenResponse 组装成功后才原子消费授权码。
+- [x] 外部 OIDC ID Token 强制校验 `iat`，并拒绝未来超过 60 秒的签发时间。
+- [x] Refresh Token 轮换携带固定的原始签发时间，轮换不会无限延长绝对有效期。
+- [x] 风险分数和时间差计算使用饱和或安全差值运算，避免极端输入溢出。
+- [x] Google 支持独立配置授权地址，企业微信查询参数统一使用 URL 编码。
+- [x] 腾讯云短信的远程 Endpoint 必须使用 HTTPS，本地开发地址允许使用 HTTP。
+- [x] 验证码签发失败时清理已写入的部分状态，验证码通过凭证在写入失败时不提前消费通过状态。
+- [x] TOTP 拒绝空 Secret，可恢复 Pipeline Run 增加输入字节数和集合规模限制。
+
 以下两项已完成，并同步更新代码、测试、README、USAGE 和 issue.md。
 
 ### A. Refresh Token 单次轮换
@@ -174,7 +186,7 @@ bridge 不新增 RBAC、业务用户中心、Session 管理和租户字段。
 - [x] 增加密码、TOTP、Token、Pipeline、Provider 和 Sender 的 benchmark。
 - [x] 增加 CI、MSRV、clippy、rustdoc、依赖安全检查和 feature 矩阵。
 - [x] SAML 已迁移到 `saml-rs` 0.8 的 AWS-LC 后端；bridge 自有 RSA 已迁移到 `sad-rsa`，测试不再直接依赖旧 RSA 包。
-- [x] 已升级 `sad-rsa`、`lettre` 和 `url` 到修复公告的版本。
+- [x] 已升级 `sad-rsa` 到 `0.10.6`，并保持 `lettre` 和 `url` 使用修复公告后的版本。
 - [x] 已评估 Passkey 替代库和直接替换 RSA 版本；`webauthn-rs` 0.6.2 仍是当前成熟实现，`crypto-glue` 固定依赖 RSA 预发布 API，直接替换会破坏依赖特性和认证链，暂不引入不成熟替代库。
 - 上游 Passkey RSA 和 SAML `chrono` 依赖属于第三方依赖记录，不纳入 bridge 计划和完成条件。
 - [x] SAML 元数据的信任策略改为调用方显式选择；生产入口使用固定证书签名，未签名模式只能作为明确的兼容选项。

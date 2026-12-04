@@ -2926,9 +2926,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sad-rsa"
-version = "0.10.4"
+version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3942ce9ca7cee9de93d2029c29a2582be940088c83dc91065e681aedec3830a1"
+checksum = "32c6f00a8be8feae5310e930688503f5cc07e397381a10dc0c394f9993bb9402"
 dependencies = [
  "const-oid 0.10.2",
  "crypto-bigint",
@@ -3419,7 +3419,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

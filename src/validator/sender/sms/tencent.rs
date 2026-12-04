@@ -35,6 +35,11 @@ impl Tencent {
             let host = url
                 .host_str()
                 .ok_or_else(|| Error::SmsFailed("Tencent endpoint has no host".into()))?;
+            if url.scheme() == "http" && !matches!(host, "localhost" | "127.0.0.1" | "::1") {
+                return Err(Error::SmsFailed(
+                    "Tencent endpoint must use HTTPS outside localhost".into(),
+                ));
+            }
             let host = url
                 .port()
                 .map_or_else(|| host.to_string(), |port| format!("{host}:{port}"));

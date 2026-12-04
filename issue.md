@@ -75,9 +75,21 @@ bridge 只负责使用调用方传入的密钥签发和校验 Token，并遵守�
 
 Passkey 的 RSA 预发布依赖和 SAML 的 `chrono` 间接依赖来自上游库，不属于 bridge 自有代码问题。bridge 保持自己的 RSA 和 `jiff` 实现，不覆盖上游版本，也不为了消除间接依赖删除已有能力。
 
+本轮 `cargo audit` 已确认 bridge 自有的 `sad-rsa` 已升级到 `0.10.6`。剩余 RSA 公告来自 `webauthn-rs` 使用的 `crypto-glue` 和预发布 `rsa`，`chrono` 来自 `saml-rs`，`pin-project-lite` 是间接依赖的 yanked 警告。它们需要等待上游升级，当前不修改 bridge 的协议实现或强行替换 Passkey、SAML 依赖。
+
 ## 可选增强
 
 如果后续希望调用方直接把多把公钥交给 bridge 校验，可以增加基于 `kid` 的只读密钥选择接口。该接口只负责选择和验签，密钥生成、保存、轮换和 JWKS 发布仍由调用方或部署层负责。
 
 相关代码：`src/token/service.rs`、`src/token/jwks.rs`。
+
+## 当前仍需讨论的架构选项
+
+### Refresh Token Family
+
+当前已经限制 Refresh Token 轮换链的绝对有效期，并保证同一个旧 Token 只能成功换发一次。是否需要在调用方存储中增加整个 Token Family 的重用检测、家族撤销和风险告警，取决于应用的会话策略。bridge 暂不维护会话家族和业务会话状态。
+
+### 多键认证材料事务
+
+验证码签发和通过凭证会涉及多个短期键。`Secrets` 当前提供单键原子操作，不提供跨键事务。bridge 会在中途写入失败时执行补偿清理，调用方如果需要严格事务语义，应在自己的 `Secrets` 实现中提供批量或事务操作，并在更高层封装对应能力。
 

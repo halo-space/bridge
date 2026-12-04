@@ -15,7 +15,7 @@ impl Device {
         if proof.device_id != self.id {
             return Err(Error::AuthFailed("Device mismatch".into()));
         }
-        if window < 0 || (now - proof.at).abs() > window {
+        if window < 0 || now.abs_diff(proof.at) > window as u64 {
             return Err(Error::AuthFailed("Device proof expired".into()));
         }
         let public_key = RsaPublicKey::from_public_key_pem(&self.public_key)

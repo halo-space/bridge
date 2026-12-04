@@ -42,7 +42,7 @@ impl Policy {
             && locked_until > now
         {
             return Decision::Locked {
-                remaining_seconds: (locked_until - now) as u64,
+                remaining_seconds: locked_until.abs_diff(now),
             };
         }
 

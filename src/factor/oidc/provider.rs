@@ -155,6 +155,17 @@ impl Provider {
         validation.validate_exp = true;
         let data = decode::<Value>(token, &decoding, &validation)
             .map_err(|error| Error::OAuthError(format!("Invalid OIDC ID token: {error}")))?;
+        let issued_at = data
+            .claims
+            .get("iat")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| Error::OAuthError("OIDC ID token missing iat".into()))?;
+        let now = crate::pkg::time::now();
+        if issued_at > now.saturating_add(60) {
+            return Err(Error::OAuthError(
+                "OIDC ID token iat is in the future".into(),
+            ));
+        }
         if let Some(audience) = data.claims.get("aud").and_then(Value::as_array)
             && audience.len() > 1
             && data.claims.get("azp").and_then(Value::as_str)

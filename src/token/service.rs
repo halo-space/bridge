@@ -115,6 +115,7 @@ impl Token {
             audience,
             scope,
             custom_claims,
+            None,
         )
     }
 
@@ -125,6 +126,7 @@ impl Token {
         audience: Option<String>,
         scope: Option<String>,
         custom_claims: Option<serde_json::Map<String, serde_json::Value>>,
+        refresh_iat: Option<i64>,
     ) -> Result<(String, String)> {
         self.validate_config()?;
         if subject.trim().is_empty() {
@@ -135,9 +137,13 @@ impl Token {
         let access_exp = now
             .checked_add(self.access_token_ttl)
             .ok_or_else(|| Error::TokenError("Access token TTL is too large".into()))?;
-        let refresh_exp = now
+        let refresh_origin = refresh_iat.unwrap_or(now);
+        let refresh_exp = refresh_origin
             .checked_add(self.refresh_token_ttl)
             .ok_or_else(|| Error::TokenError("Refresh token TTL is too large".into()))?;
+        if refresh_exp <= now {
+            return Err(Error::TokenError("Refresh token lifetime has ended".into()));
+        }
         let username = username.unwrap_or(subject).to_string();
 
         // 1. Access Token（携带身份载荷和自定义扩展字段）
@@ -155,7 +161,12 @@ impl Token {
             custom: custom_claims,
         };
 
-        // 2. Refresh Token
+        // 2. Refresh Token。refresh_iat 固定整条轮换链的起点，避免无限滑动续期。
+        let mut refresh_custom = serde_json::Map::new();
+        refresh_custom.insert(
+            "refresh_iat".into(),
+            serde_json::Value::Number(refresh_origin.into()),
+        );
         let refresh_claims = Claims {
             kind: "refresh".into(),
             sub: subject.to_string(),
@@ -167,7 +178,7 @@ impl Token {
             jti: uuid::Uuid::new_v4().to_string(),
             username,
             scope,
-            custom: serde_json::Map::new(),
+            custom: refresh_custom,
         };
 
         let (access_token, refresh_token) = if let Some(ref priv_pem) = self.rsa_private_pem {
@@ -330,12 +341,24 @@ impl Token {
         if claims.kind != "refresh" {
             return Err(Error::TokenError("Expected refresh claims".into()));
         }
+        let origin = claims
+            .custom
+            .get("refresh_iat")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(claims.iat);
+        let now = crate::pkg::time::now();
+        if origin > now {
+            return Err(Error::TokenError(
+                "Refresh token origin is in the future".into(),
+            ));
+        }
         self.issue_subject(
             &claims.sub,
             Some(&claims.username),
             claims.aud.clone(),
             claims.scope.clone(),
             None,
+            Some(origin),
         )
     }
 
@@ -422,7 +445,17 @@ fn validate_custom(
     for key in claims.keys() {
         if matches!(
             key.as_str(),
-            "kind" | "sub" | "iss" | "aud" | "exp" | "iat" | "nbf" | "jti" | "username" | "scope"
+            "kind"
+                | "sub"
+                | "iss"
+                | "aud"
+                | "exp"
+                | "iat"
+                | "nbf"
+                | "jti"
+                | "username"
+                | "scope"
+                | "refresh_iat"
         ) {
             return Err(Error::TokenError(format!(
                 "Custom claim uses a reserved name: {key}"
@@ -436,4 +469,32 @@ fn validate_custom(
         return Err(Error::TokenError("Custom claims are too large".into()));
     }
     Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn refuses_refresh_after_absolute_lifetime() {
+        let token = Token::new("refresh-secret-32-bytes-long-enough", "halo", 60, 5);
+        let claims = Claims {
+            kind: "refresh".into(),
+            sub: "subject".into(),
+            iss: "halo".into(),
+            aud: Some("client".into()),
+            exp: crate::pkg::time::now() + 60,
+            iat: crate::pkg::time::now(),
+            nbf: crate::pkg::time::now(),
+            jti: "jti".into(),
+            username: "subject".into(),
+            scope: None,
+            custom: serde_json::Map::from_iter([(
+                "refresh_iat".into(),
+                json!(crate::pkg::time::now() - 10),
+            )]),
+        };
+        assert!(token.renew_claims(&claims).is_err());
+    }
 }

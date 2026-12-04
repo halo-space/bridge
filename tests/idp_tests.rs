@@ -211,6 +211,11 @@ async fn test_social_and_enterprise_providers() {
         .authorize_url("state_google", "https://halo.run/oauth/google/callback")
         .unwrap();
     assert!(google_url.contains("client_id=google-client"));
+    let custom_google_url = google
+        .authorize("https://accounts.example.test/authorize")
+        .authorize_url("state_google", "https://halo.run/oauth/google/callback")
+        .unwrap();
+    assert!(custom_google_url.starts_with("https://accounts.example.test/authorize?"));
     let google_profile = factor::social::Google::parse(&serde_json::json!({
         "sub": "google-sub",
         "name": "Google User",
@@ -1139,6 +1144,25 @@ async fn test_oidc_code_keeps_nonce_and_survives_failed_pkce() {
     )
     .await
     .unwrap();
+    let bad_token = token::Token::new("short", "halo", 60, 600);
+    assert!(
+        oidc::Flow::exchange(
+            &clients,
+            &bad_token,
+            &kv,
+            &oidc::TokenRequest {
+                grant_type: "authorization_code".into(),
+                code: Some(code2.clone()),
+                redirect_uri: Some(authorize.redirect_uri.clone()),
+                client_id: "web".into(),
+                client_secret: None,
+                code_verifier: Some(verifier2.clone()),
+                refresh_token: None,
+            },
+        )
+        .await
+        .is_err()
+    );
     let token = token::Token::new("oidc-secret-32-bytes-long-enough", "halo", 60, 600);
     let response = oidc::Flow::exchange(
         &clients,
@@ -1308,6 +1332,7 @@ fn test_lockout_policy() {
 
 #[test]
 fn test_totp_and_recovery_codes() {
+    assert!(halo::pkg::totp::Totp::generate_code("", 1).is_err());
     // 1. 生成秘钥与绑定链接
     let secret = halo::pkg::totp::Totp::generate_secret();
     assert!(!secret.is_empty());
