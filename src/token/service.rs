@@ -1,13 +1,17 @@
 use super::claims::Claims;
+use super::jwks::JwksResponse;
 use crate::error::{Error, Result};
 use crate::store::Secrets;
 use crate::types::{Identity, User};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
+};
 
 pub struct Token {
     secret: String,
     rsa_private_pem: Option<String>,
     rsa_public_pem: Option<String>,
+    rsa_public_keys: Option<JwksResponse>,
     issuer: String,
     access_token_ttl: i64,
     refresh_token_ttl: i64,
@@ -25,6 +29,7 @@ impl Token {
             secret: secret.into(),
             rsa_private_pem: None,
             rsa_public_pem: None,
+            rsa_public_keys: None,
             issuer: issuer.into(),
             access_token_ttl,
             refresh_token_ttl,
@@ -44,11 +49,38 @@ impl Token {
             secret: String::new(),
             rsa_private_pem: Some(private_pem.into()),
             rsa_public_pem: Some(public_pem.into()),
+            rsa_public_keys: None,
             issuer: issuer.into(),
             access_token_ttl,
             refresh_token_ttl,
             key_id: None,
         }
+    }
+
+    /// 构造支持密钥轮换的 RS256 Token。
+    ///
+    /// `kid` 是当前签发密钥的编号，`keys` 可以同时包含当前和仍在有效期内的旧公钥。
+    /// bridge 只按 Token Header 中的 `kid` 选择公钥，不生成、保存或轮换密钥。
+    pub fn with_rsa_keys(
+        issuer: impl Into<String>,
+        access_token_ttl: i64,
+        refresh_token_ttl: i64,
+        private_pem: impl Into<String>,
+        kid: impl Into<String>,
+        keys: JwksResponse,
+    ) -> Result<Self> {
+        let kid = kid.into();
+        validate_keys(&keys, &kid)?;
+        Ok(Self {
+            secret: String::new(),
+            rsa_private_pem: Some(private_pem.into()),
+            rsa_public_pem: None,
+            rsa_public_keys: Some(keys),
+            issuer: issuer.into(),
+            access_token_ttl,
+            refresh_token_ttl,
+            key_id: Some(kid),
+        })
     }
 
     /// 为 RS256 Token 设置与 JWKS 对应的密钥编号。
@@ -439,7 +471,7 @@ impl Token {
 
     fn verify(&self, token: &str) -> Result<Claims> {
         self.validate_signing_config()?;
-        let alg = if self.rsa_public_pem.is_some() {
+        let alg = if self.rsa_public_pem.is_some() || self.rsa_public_keys.is_some() {
             Algorithm::RS256
         } else {
             Algorithm::HS256
@@ -450,7 +482,33 @@ impl Token {
         validation.validate_exp = true;
         validation.validate_aud = false;
 
-        let token_data = if let Some(ref pub_pem) = self.rsa_public_pem {
+        let token_data = if let Some(ref keys) = self.rsa_public_keys {
+            let header = decode_header(token)
+                .map_err(|error| Error::TokenError(format!("Invalid token header: {error}")))?;
+            if header.alg != Algorithm::RS256 {
+                return Err(Error::TokenError("Token must use RS256".into()));
+            }
+            let kid = header
+                .kid
+                .as_deref()
+                .ok_or_else(|| Error::TokenError("Token is missing kid".into()))?;
+            let key = keys
+                .keys
+                .iter()
+                .find(|key| key.kid == kid)
+                .ok_or_else(|| Error::TokenError("RSA signing key not found".into()))?;
+            let n = key
+                .n
+                .as_deref()
+                .ok_or_else(|| Error::TokenError("RSA signing key is missing modulus".into()))?;
+            let e = key
+                .e
+                .as_deref()
+                .ok_or_else(|| Error::TokenError("RSA signing key is missing exponent".into()))?;
+            let decoding = DecodingKey::from_rsa_components(n, e)
+                .map_err(|error| Error::TokenError(format!("Invalid RSA signing key: {error}")))?;
+            decode::<Claims>(token, &decoding, &validation)
+        } else if let Some(ref pub_pem) = self.rsa_public_pem {
             let key = DecodingKey::from_rsa_pem(pub_pem.as_bytes())
                 .map_err(|e| Error::TokenError(format!("Invalid RSA public key: {e}")))?;
             decode::<Claims>(token, &key, &validation)
@@ -482,6 +540,19 @@ impl Token {
                 "Access token TTL must be positive".into(),
             ));
         }
+        if self.rsa_public_keys.is_some() {
+            if self.rsa_private_pem.is_none() {
+                return Err(Error::TokenError(
+                    "RSA private key is required with a public key set".into(),
+                ));
+            }
+            if self.rsa_public_pem.is_some() || self.key_id.is_none() {
+                return Err(Error::TokenError(
+                    "RSA key set requires a private key and active kid".into(),
+                ));
+            }
+            return Ok(());
+        }
         match (&self.rsa_private_pem, &self.rsa_public_pem) {
             (Some(_), Some(_)) => Ok(()),
             (Some(_), None) | (None, Some(_)) => Err(Error::TokenError(
@@ -493,6 +564,42 @@ impl Token {
             (None, None) => Ok(()),
         }
     }
+}
+
+fn validate_keys(keys: &JwksResponse, active: &str) -> Result<()> {
+    if active.trim().is_empty() {
+        return Err(Error::TokenError("RSA key id cannot be empty".into()));
+    }
+    if keys.keys.is_empty() {
+        return Err(Error::TokenError(
+            "RSA public key set cannot be empty".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for key in &keys.keys {
+        if key.kty != "RSA" || key.alg != "RS256" || key.use_ != "sig" {
+            return Err(Error::TokenError(
+                "RSA public key set contains an unsupported key".into(),
+            ));
+        }
+        if key.kid.trim().is_empty() || !seen.insert(key.kid.as_str()) {
+            return Err(Error::TokenError(
+                "RSA public key set contains a duplicate or empty kid".into(),
+            ));
+        }
+        if key.n.as_deref().is_none_or(str::is_empty) || key.e.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(Error::TokenError(
+                "RSA public key set contains an incomplete key".into(),
+            ));
+        }
+    }
+    if !seen.contains(active) {
+        return Err(Error::TokenError(
+            "Active RSA key is missing from the public key set".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_custom(

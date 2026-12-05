@@ -404,6 +404,74 @@ fn test_token_issue_and_verify_rs256_and_jwks() {
 }
 
 #[test]
+fn test_token_rsa_key_rotation_selects_by_kid() {
+    use sad_rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding};
+
+    let mut rng = rand::rng();
+    let old_private = sad_rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let old_private_pem = old_private
+        .to_pkcs8_pem(LineEnding::LF)
+        .unwrap()
+        .to_string();
+    let old_public = sad_rsa::RsaPublicKey::from(&old_private);
+    let old_public_pem = old_public.to_public_key_pem(LineEnding::LF).unwrap();
+
+    let new_private = sad_rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let new_private_pem = new_private
+        .to_pkcs8_pem(LineEnding::LF)
+        .unwrap()
+        .to_string();
+    let new_public = sad_rsa::RsaPublicKey::from(&new_private);
+    let new_public_pem = new_public.to_public_key_pem(LineEnding::LF).unwrap();
+
+    let old_jwk = token::JwksResponse::from_rsa_pem(&old_public_pem, "old").unwrap();
+    let new_jwk = token::JwksResponse::from_rsa_pem(&new_public_pem, "new").unwrap();
+    let mut keys = old_jwk.keys;
+    keys.extend(new_jwk.keys);
+    let keys = token::JwksResponse::new(keys);
+
+    let old = token::Token::with_rsa_keys(
+        "halo-idp",
+        3600,
+        86400,
+        old_private_pem,
+        "old",
+        keys.clone(),
+    )
+    .unwrap();
+    let current = token::Token::with_rsa_keys(
+        "halo-idp",
+        3600,
+        86400,
+        new_private_pem.clone(),
+        "new",
+        keys,
+    )
+    .unwrap();
+    let identity = Identity::new("password", "rotation-user");
+
+    let (old_access, _) = old.issue_identity("console", &identity, None).unwrap();
+    let (new_access, _) = current.issue_identity("console", &identity, None).unwrap();
+    assert!(current.verify_access("console", &old_access).is_ok());
+    assert!(current.verify_access("console", &new_access).is_ok());
+
+    let missing_kid =
+        token::Token::with_rsa_pem("halo-idp", 3600, 86400, &new_private_pem, &new_public_pem);
+    let (missing_token, _) = missing_kid
+        .issue_identity("console", &identity, None)
+        .unwrap();
+    assert!(current.verify_access("console", &missing_token).is_err());
+
+    let unknown_kid =
+        token::Token::with_rsa_pem("halo-idp", 3600, 86400, &new_private_pem, &new_public_pem)
+            .kid("retired");
+    let (unknown_token, _) = unknown_kid
+        .issue_identity("console", &identity, None)
+        .unwrap();
+    assert!(current.verify_access("console", &unknown_token).is_err());
+}
+
+#[test]
 fn test_pkce_s256_verify() {
     let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     let mut hasher = Sha256::new();

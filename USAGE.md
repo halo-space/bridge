@@ -1090,6 +1090,27 @@ assert_eq!(claims.sub, "account-42");
 let _ = refresh;
 ```
 
+密钥轮换时，把当前公钥和仍需验签的旧公钥一起交给 `with_rsa_keys`。签发使用传入的活动 `kid`，校验会从 Token Header 的 `kid` 选择对应公钥。密钥生成、保存、下线和 JWKS 发布仍由调用方负责。
+
+```rust
+use halo::bridge::{token::{JwksResponse, Token}, Identity};
+
+let keys = JwksResponse::new(vec![current_jwk, previous_jwk]);
+let token = Token::with_rsa_keys(
+    "halo-console",
+    900,
+    86_400,
+    current_private_pem,
+    "key-current",
+    keys,
+)?;
+let identity = Identity::new("password", "account-42");
+let access = token.issue_access("halo-console", &identity, None)?;
+let claims = token.verify_access("halo-console", &access)?;
+```
+
+缺少 `kid`、未知 `kid`、重复 `kid` 或活动 `kid` 不在公钥集合中的配置都会被拒绝。旧公钥从集合中移除后，使用旧密钥签发的 Token 也会停止通过校验。
+
 ### 10.2 Magic Link
 
 签发、检查和单次消费由两个模块分别负责。下面示例只展示不涉及存储的签发和检查；生产环境使用 `verifier::Magic::take` 配合调用方的 `Secrets` 原子消费：

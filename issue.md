@@ -77,11 +77,11 @@ Passkey 的 RSA 预发布依赖和 SAML 的 `chrono` 间接依赖来自上游库
 
 本轮 `cargo audit` 已确认 bridge 自有的 `sad-rsa` 已升级到 `0.10.6`。剩余 RSA 公告来自 `webauthn-rs` 使用的 `crypto-glue` 和预发布 `rsa`，`chrono` 来自 `saml-rs`，`pin-project-lite` 是间接依赖的 yanked 警告。它们需要等待上游升级，当前不修改 bridge 的协议实现或强行替换 Passkey、SAML 依赖。
 
-## 可选增强
+## 已完成：RSA 多密钥按 `kid` 校验
 
-如果后续希望调用方直接把多把公钥交给 bridge 校验，可以增加基于 `kid` 的只读密钥选择接口。该接口只负责选择和验签，密钥生成、保存、轮换和 JWKS 发布仍由调用方或部署层负责。
+`Token::with_rsa_keys` 接受活动私钥、活动 `kid` 和调用方提供的公钥集合。签发使用活动 `kid`，验签按 Token Header 中的 `kid` 选择公钥。缺少、未知、重复 `kid` 或活动密钥不在公钥集合中都会拒绝。
 
-相关代码：`src/token/service.rs`、`src/token/jwks.rs`。
+密钥生成、保存、轮换、旧密钥下线和 JWKS 发布仍由调用方或部署层负责。相关代码：`src/token/service.rs`、`src/token/jwks.rs`。
 
 ## 当前仍需讨论的架构选项
 
@@ -108,19 +108,18 @@ Passkey 的 RSA 预发布依赖和 SAML 的 `chrono` 间接依赖来自上游库
 
 ### 仍需讨论
 
-1. RSA 密钥是否由 bridge 提供多公钥按 `kid` 选择。当前单个 `Token` 只配置一对密钥，轮换期间由调用方自行维护多实例。
-2. 内置认证失败是否统一转换为 `Progress::Deny` 或 `Progress::Retry`。当前内置能力返回 `Error`，自定义 Runner 可以返回 `Output::Fail`，应用层需要处理两种契约。
-3. `Node` 是否继续同时公开 `fields`、`input` 和 `output`。这三套字段可能被直接构造成不一致，收成单一字段模型会带来公共 API 变更。
-4. 默认 `Services` 是否允许注入 `Codecs`。密码模块支持自定义算法，但默认 Services 当前只能使用默认 Codecs，新增注入入口会影响 Services 的构造方式。
-5. `Cards`、`Services`、`Runner` 是否合并为一个显式注册入口。当前页面能力、默认执行能力和自定义执行能力分开注册，发布前需要多次同步检查。
-6. `Runner` 是否需要对象安全的动态注册方式。原生 async trait 不能直接作为 `Box<dyn Runner>`，多个自定义 Runner 只能嵌套 `Fallback`。
-7. `timeout` 是否需要提供真正取消 Runner Future 的适配层。当前 timeout 只检查开始前和完成后，卡住的网络请求仍由调用方 runtime 负责取消。
-8. 多路 route 是否要在 bridge 内真正并发执行。当前 fan-out 会同时激活多个逻辑分支，但 Runner 按队列串行执行。
-9. OIDC 低层接口是否强制非空 `state`、`redirect_uri`、`client_id` 和必要的 `nonce`。当前这些参数部分交给调用方校验，低层自由度较高但安全护栏较弱。
-10. 社交和企业 Provider 是否需要统一的协议接口。当前每个 Provider 都有独立方法，页面按配置动态选择时需要调用方自己编写分派 Runner。
-11. `SocialProfile.raw` 是否默认保留完整第三方响应。它便于业务扩展，也增加了调用方误保存敏感字段的风险。
-12. Refresh Token 是否需要 Family 级别的重用检测、撤销和风险告警。当前只限制绝对生命周期并消费单个旧 Token。
-13. `Secrets` 的 `take_if`、`claim`、`incr` 是否需要补充更严格的原子性和过期语义文档，避免不同存储实现产生不同并发结果。
+1. 内置认证失败是否统一转换为 `Progress::Deny` 或 `Progress::Retry`。当前内置能力返回 `Error`，自定义 Runner 可以返回 `Output::Fail`，应用层需要处理两种契约。
+2. `Node` 是否继续同时公开 `fields`、`input` 和 `output`。这三套字段可能被直接构造成不一致，收成单一字段模型会带来公共 API 变更。
+3. 默认 `Services` 是否允许注入 `Codecs`。密码模块支持自定义算法，但默认 Services 当前只能使用默认 Codecs，新增注入入口会影响 Services 的构造方式。
+4. `Cards`、`Services`、`Runner` 是否合并为一个显式注册入口。当前页面能力、默认执行能力和自定义执行能力分开注册，发布前需要多次同步检查。
+5. `Runner` 是否需要对象安全的动态注册方式。原生 async trait 不能直接作为 `Box<dyn Runner>`，多个自定义 Runner 只能嵌套 `Fallback`。
+6. `timeout` 是否需要提供真正取消 Runner Future 的适配层。当前 timeout 只检查开始前和完成后，卡住的网络请求仍由调用方 runtime 负责取消。
+7. 多路 route 是否要在 bridge 内真正并发执行。当前 fan-out 会同时激活多个逻辑分支，但 Runner 按队列串行执行。
+8. OIDC 低层接口是否强制非空 `state`、`redirect_uri`、`client_id` 和必要的 `nonce`。当前这些参数部分交给调用方校验，低层自由度较高但安全护栏较弱。
+9. 社交和企业 Provider 是否需要统一的协议接口。当前每个 Provider 都有独立方法，页面按配置动态选择时需要调用方自己编写分派 Runner。
+10. `SocialProfile.raw` 是否默认保留完整第三方响应。它便于业务扩展，也增加了调用方误保存敏感字段的风险。
+11. Refresh Token 是否需要 Family 级别的重用检测、撤销和风险告警。当前只限制绝对生命周期并消费单个旧 Token。
+12. `Secrets` 的 `take_if`、`claim`、`incr` 是否需要补充更严格的原子性和过期语义文档，避免不同存储实现产生不同并发结果。
 
 ### 当前不纳入 bridge
 
