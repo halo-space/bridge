@@ -53,9 +53,7 @@ where
             .update(&auth.credential_id, stored.sign_count, updated)
             .await?
         {
-            return Err(Error::WebAuthnError(
-                "Passkey counter update lost race".into(),
-            ));
+            return Err(Error::Transient("Passkey counter update lost race".into()));
         }
         let identity = context
             .identity

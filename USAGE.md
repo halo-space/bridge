@@ -327,6 +327,8 @@ let services = Services::new(
 
 参数按顺序对应：临时材料、用户、TOTP、Passkey、审计事件、Device 和通知服务。`Services` 不创建这些依赖，只保存调用方传入的实现。
 
+`Services` 会在 Runner 边界把预期的认证拒绝转换成 `Output::Fail`。密码错误、验证码错误和 Passkey 校验失败会由 Pipeline 统一变成 `Progress::Retry` 或 `Progress::Deny`。存储故障、网络故障、配置错误和未注册能力仍返回 `Error`，调用方可以据此记录故障或触发基础设施重试。
+
 如果某一步必须使用公司自己的账号系统、风控系统或验证码服务，就实现 `Runner`：
 
 ```rust
@@ -768,14 +770,20 @@ struct CompanyPassword;
 
 impl Runner for CompanyPassword {
     async fn run(&self, node: &Node, context: &Context) -> halo::Result<Output> {
-        let input = context.data[&node.id]
-            .as_object()
-            .ok_or(halo::Error::InvalidCredentials)?;
+        let Some(input) = context.data[&node.id].as_object() else {
+            return Ok(Output::Fail {
+                reason: "登录输入无效".into(),
+                retry: false,
+            });
+        };
         let account = input["account"].as_str().unwrap_or_default();
         let password = input["password"].as_str().unwrap_or_default();
 
         if account != "alice" || password != "company-secret" {
-            return Err(halo::Error::InvalidCredentials);
+            return Ok(Output::Fail {
+                reason: "账号或密码错误".into(),
+                retry: true,
+            });
         }
 
         Ok(Output::Pass {
@@ -788,7 +796,7 @@ impl Runner for CompanyPassword {
 }
 ```
 
-`node.id` 用来读取当前节点的数据，`account` 和 `password` 是调用方自己约定的字段。成功返回 `Identity` 后，后续节点可以继续使用这份身份；失败返回 `InvalidCredentials`，Pipeline 会按节点策略处理。
+`node.id` 用来读取当前节点的数据，`account` 和 `password` 是调用方自己约定的字段。成功返回 `Identity` 后，后续节点可以继续使用这份身份；用户输入不通过时返回 `Output::Fail`，Pipeline 会按节点策略处理。Runner 只有在存储、网络或程序本身出错时才返回 `Error`。
 
 自定义 Runner 可以读取节点配置：
 

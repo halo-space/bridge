@@ -329,7 +329,7 @@ where
 
     async fn run(&self, node: &Node, context: &Context) -> Result<Output> {
         let handler = self.table.get(&node.kind);
-        match (&node.kind, handler) {
+        let result = match (&node.kind, handler) {
             (Kind::Input, _) => Err(Error::Internal("Input node requires an input event".into())),
             (Kind::Check(kind), Some(Handler::Check)) => self.check(node, context, kind).await,
             (Kind::Issue(kind), Some(Handler::Issue)) => self.issue(node, context, kind).await,
@@ -339,8 +339,30 @@ where
             (kind, _) => Err(Error::Unsupported(format!(
                 "Unsupported pipeline capability: {kind:?}"
             ))),
+        };
+        match result {
+            Ok(output) => Ok(output),
+            Err(error) => failure(error),
         }
     }
+}
+
+fn failure(error: Error) -> Result<Output> {
+    let retry = match &error {
+        Error::InvalidCredentials
+        | Error::InvalidVerificationCode
+        | Error::VerificationCodeExpired
+        | Error::CaptchaFailed(_)
+        | Error::CaptchaExpired
+        | Error::WebAuthnError(_)
+        | Error::MagicLinkError(_) => true,
+        Error::UserNotFound | Error::UserDisabled | Error::RiskBlocked(_) => false,
+        _ => return Err(error),
+    };
+    Ok(Output::Fail {
+        reason: error.to_string(),
+        retry,
+    })
 }
 
 fn pass(data: Value) -> Output {

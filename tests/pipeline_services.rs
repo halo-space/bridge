@@ -96,6 +96,15 @@ impl Factors for FactorMem {
 }
 
 #[derive(Clone, Default)]
+struct BrokenFactors;
+
+impl Factors for BrokenFactors {
+    async fn find_totp(&self, _identity: &halo::Identity) -> halo::Result<Option<TotpBinding>> {
+        Err(Error::StoreError("factor store unavailable".into()))
+    }
+}
+
+#[derive(Clone, Default)]
 struct PasskeyMem;
 
 impl Passkeys for PasskeyMem {
@@ -380,6 +389,117 @@ async fn pipeline_runs_totp_and_password_verifiers() {
         pipeline.run(&mut run, &services).await.unwrap(),
         Progress::Done
     );
+}
+
+#[tokio::test]
+async fn services_convert_auth_failures_into_pipeline_progress() {
+    let services = services(
+        Mem::default(),
+        user(),
+        FactorMem {
+            binding: TotpBinding {
+                secret: Totp::generate_secret(),
+                enabled: true,
+            },
+        },
+        EventMem::default(),
+    );
+    let pipeline = Pipeline::new("totp", vec![Node::verify("totp", "totp").retries(1)]);
+    let (mut run, _) = pipeline.start(Context::default()).unwrap();
+    pipeline
+        .resume(
+            &mut run,
+            Event::Input {
+                node: "totp".into(),
+                data: serde_json::json!({
+                    "account": "alice",
+                    "code": "000000",
+                    "timestamp": halo::pkg::time::now(),
+                }),
+                at: 1,
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        pipeline.run(&mut run, &services).await.unwrap(),
+        Progress::Retry { ref node, .. } if node == "totp"
+    ));
+    pipeline
+        .resume(
+            &mut run,
+            Event::Input {
+                node: "totp".into(),
+                data: serde_json::json!({
+                    "account": "alice",
+                    "code": "000000",
+                    "timestamp": halo::pkg::time::now(),
+                }),
+                at: 2,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        pipeline.run(&mut run, &services).await.unwrap(),
+        Progress::Deny { ref node, .. } if node == "totp"
+    ));
+}
+
+#[tokio::test]
+async fn services_keep_operational_failures_as_errors() {
+    let notify = Notify::new(
+        SmtpSender::new(SmtpConfig::default()),
+        SmsSender::new(SmsConfig::default()),
+    );
+    let services = Services::new(
+        Mem::default(),
+        UserMem { user: user() },
+        BrokenFactors,
+        PasskeyMem,
+        EventMem::default(),
+        DeviceMem::default(),
+        notify,
+    );
+    let pipeline = Pipeline::new("totp", vec![Node::verify("totp", "totp")]);
+    let (mut run, _) = pipeline.start(Context::default()).unwrap();
+    pipeline
+        .resume(
+            &mut run,
+            Event::Input {
+                node: "totp".into(),
+                data: serde_json::json!({
+                    "account": "alice",
+                    "code": "000000",
+                    "timestamp": halo::pkg::time::now(),
+                }),
+                at: 1,
+            },
+        )
+        .unwrap();
+
+    let node = Node::verify("totp", "totp");
+    let context = Context {
+        data: [(
+            "totp".into(),
+            serde_json::json!({
+                "account": "alice",
+                "code": "000000",
+                "timestamp": halo::pkg::time::now(),
+            }),
+        )]
+        .into_iter()
+        .collect(),
+        ..Context::default()
+    };
+    assert!(matches!(
+        <Services<Mem, UserMem, BrokenFactors, PasskeyMem, EventMem, DeviceMem> as halo::bridge::Runner>::run(
+            &services,
+            &node,
+            &context,
+        )
+        .await,
+        Err(Error::StoreError(message)) if message == "factor store unavailable"
+    ));
 }
 
 #[tokio::test]
