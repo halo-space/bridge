@@ -39,7 +39,7 @@ where
         }
         if kind == "present" {
             let data = context.data.get(&node.id);
-            for field in &node.fields {
+            for field in node.input.keys() {
                 let present = data
                     .and_then(|value| value.get(field))
                     .and_then(Value::as_str)

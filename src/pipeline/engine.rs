@@ -1025,17 +1025,17 @@ impl Pipeline {
 
     fn need(&self, node_id: &str) -> Progress {
         let node = &self.nodes[node_id];
-        let (kind, fields) = match &node.kind {
-            Kind::Input => ("input".into(), node.fields.clone()),
-            Kind::Check(kind) => (kind.clone(), Vec::new()),
-            Kind::Issue(kind) => (kind.clone(), Vec::new()),
-            Kind::Verify(kind) => (kind.clone(), Vec::new()),
-            Kind::Effect(kind) => (kind.clone(), Vec::new()),
+        let kind = match &node.kind {
+            Kind::Input => "input".into(),
+            Kind::Check(kind) => kind.clone(),
+            Kind::Issue(kind) => kind.clone(),
+            Kind::Verify(kind) => kind.clone(),
+            Kind::Effect(kind) => kind.clone(),
         };
         Progress::Need {
             node: node_id.to_string(),
             kind,
-            fields,
+            fields: node.input.keys().cloned().collect(),
         }
     }
 
@@ -1909,6 +1909,24 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("fields do not match"));
+    }
+
+    #[test]
+    fn need_exposes_registered_input_for_verify_nodes() {
+        let mut verify = Node::verify("verify", "totp");
+        verify
+            .input
+            .insert("code".into(), Field::new("string", true));
+        let pipeline = Pipeline::new("verify", vec![verify]);
+        let (_, progress) = pipeline.start(Context::default()).unwrap();
+        assert_eq!(
+            progress,
+            Progress::Need {
+                node: "verify".into(),
+                kind: "totp".into(),
+                fields: vec!["code".into()],
+            }
+        );
     }
 
     #[tokio::test]

@@ -57,7 +57,6 @@ pub enum Join {
 pub struct Node {
     pub id: String,
     pub kind: Kind,
-    pub fields: Vec<String>,
     #[serde(default)]
     pub input: BTreeMap<String, Field>,
     #[serde(default)]
@@ -79,15 +78,14 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn input(id: impl Into<String>, fields: Vec<String>) -> Self {
-        let input = fields
+    pub fn input(id: impl Into<String>, names: Vec<String>) -> Self {
+        let input = names
             .iter()
             .map(|field| (field.clone(), Field::new("any", false)))
             .collect();
         Self {
             id: id.into(),
             kind: Kind::Input,
-            fields,
             input,
             output: BTreeMap::new(),
             args: Value::Null,
@@ -164,7 +162,6 @@ impl Node {
         Self {
             id: id.into(),
             kind,
-            fields: Vec::new(),
             input: BTreeMap::new(),
             output: BTreeMap::new(),
             args: Value::Null,

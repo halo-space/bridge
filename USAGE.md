@@ -187,6 +187,8 @@ let cards = cards
 let schema = cards.schema();
 ```
 
+`field` 和 `optional` 定义的是能力固定的输入契约。它们会出现在 `Cards::schema()` 的能力说明中，页面选择能力后直接读取这些字段。Pipeline 节点只保存 `type`、`code` 和 `args`，不再保存 `fields`。
+
 这段代码只注册“允许配置的能力”，不会生成下面这些登录流程：
 
 ```text
@@ -242,7 +244,7 @@ let schema = cards.schema();
 
 ```rust
 // 只允许页面使用这个自定义能力码；具体执行仍由自定义 Runner 提供。
-let cards = cards.add(Op::Verify, "custom.employee_card");
+let cards = cards.add(Op::Verify, "custom.card");
 ```
 
 页面只能引用已经注册的能力码。未知能力、错误参数类型、缺少必填参数和非法边都会在发布阶段被拒绝。
@@ -261,7 +263,6 @@ let cards = cards.add(Op::Verify, "custom.employee_card");
       "id": "input",
       "type": "input",
       "code": "account",
-      "fields": ["account", "password"],
       "edges": [{"to": "password"}]
     },
     {
@@ -291,6 +292,8 @@ let cards = cards.add(Op::Verify, "custom.employee_card");
 - `type`：节点职责，例如 `input`、`verify`、`issue`、`effect`。
 - `code`：该职责使用的能力码，例如 `password`、`sms.send`。
 - `args`：传给能力实现的页面参数。
+- `input`：由能力注册表提供的固定输入字段，不能写入 Pipeline JSON。
+- `output`：由能力注册表提供的固定输出字段，不能写入 Pipeline JSON。
 - `edges`：当前节点完成后去哪里。
 
 编译时校验配置：

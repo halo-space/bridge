@@ -133,6 +133,13 @@ bridge 不新增 RBAC、业务用户中心、Session 管理和租户字段。
 - [x] TOTP 支持调用方配置算法、位数、周期和允许偏移。
 - [x] TOTP Secret 增加绑定、启用、停用和替换时的调用方存储契约说明。
 
+### 11. Pipeline 输入契约收口
+
+- [x] 删除 `Node` 和 `NodeConfig` 的重复 `fields` 字段。
+- [x] 由 `Node.input` 作为唯一输入契约，`Node.output` 继续描述 Runner 输出。
+- [x] `Progress::Need.fields` 从当前节点的 `input` 自动生成，覆盖 Input 和 Verify 节点。
+- [x] 页面、应用配置、示例、测试和使用手册不再生成或保存节点 `fields`。
+
 ### 8. Passkey 状态和存储闭环
 
 - [x] 注册和认证状态明确由调用方以短期单次凭证保存和消费。
