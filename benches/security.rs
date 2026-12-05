@@ -33,8 +33,8 @@ fn main() {
     let identity = Identity::new("local", "benchmark");
     let started = Instant::now();
     for _ in 0..rounds * 10 {
-        let (access, _) = token.issue_identity(&identity, None, None).unwrap();
-        black_box(token.verify_token(&access).unwrap());
+        let (access, _) = token.issue_identity("bench", &identity, None).unwrap();
+        black_box(token.verify_access("bench", &access).unwrap());
     }
     println!(
         "token rounds={} elapsed={:?}",

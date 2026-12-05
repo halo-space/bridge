@@ -44,10 +44,14 @@ impl Flow {
             ));
         }
 
-        let claims = token.verify_refresh(refresh_token)?;
-        if claims.aud.as_deref() != Some(req.client_id.as_str()) {
-            return Err(Error::InvalidClient("Refresh token client mismatch".into()));
-        }
+        let claims = token
+            .verify_refresh(&req.client_id, refresh_token)
+            .map_err(|error| match error {
+                Error::TokenError(message) if message == "Invalid refresh token audience" => {
+                    Error::InvalidClient("Refresh token client mismatch".into())
+                }
+                error => error,
+            })?;
         if Self::is_token_revoked(kv, refresh_token).await? {
             return Err(Error::TokenError("Refresh token revoked".into()));
         }
@@ -59,7 +63,7 @@ impl Flow {
             .as_deref()
             .is_some_and(|scope| scope.split_whitespace().any(|value| value == "openid"))
         {
-            Some(token.issue_id_claims(&claims, req.client_id.clone())?)
+            Some(token.issue_id_claims(req.client_id.clone(), &claims)?)
         } else {
             None
         };

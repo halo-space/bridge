@@ -32,8 +32,8 @@ proptest! {
     fn token_subject_round_trips(subject in "[a-zA-Z0-9:_-]{1,48}") {
         let token = Token::new("property-secret-with-at-least-32-bytes", "bridge", 300, 600);
         let identity = Identity::new("test", subject.clone());
-        let (access, _) = token.issue_identity(&identity, None, None).unwrap();
-        let claims = token.verify_token(&access).unwrap();
+        let (access, _) = token.issue_identity("property", &identity, None).unwrap();
+        let claims = token.verify_access("property", &access).unwrap();
         prop_assert_eq!(claims.sub, subject);
     }
 }

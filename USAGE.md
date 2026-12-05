@@ -847,6 +847,8 @@ let sender = SmsSender::with(
 
 腾讯云短信使用 API 3.0 `SendSms` 和 TC3-HMAC-SHA256。生产配置填写 `sdk_app_id`、`sign_name`、`template_code`、`access_key_id`、`access_key_secret` 和可选 `region`。开发环境可以注入 Mock `Sender`，生产环境建议启用严格发送失败策略。
 
+应用启动或配置发布时可以先调用 `SmsSender::validate()` 和 `SmtpSender::validate()`。启用真实通道后，缺少供应商密钥、签名、模板、SMTP 账号或加密模式会立即返回错误，避免第一次登录时才发现配置问题。`encryption` 只接受 `tls`、`ssl`、`starttls` 和显式的 `none`。`none` 仅适合调用方明确控制的内网测试环境。
+
 社交和企业 Provider 默认使用 15 秒连接与请求超时。GitHub 可以通过 `auth` 和 `api` 替换授权与 API 地址，Google 可以通过 `auth` 和 `userinfo` 替换授权与用户资料地址；测试环境可以通过 `timeout` 和这些端点替换默认值。
 
 Provider 的网络连接失败、请求超时和 HTTP 5xx 会返回 `Error::Transient`，Pipeline 可以按节点 `retries` 重试；授权码无效、字段缺失、签名不匹配和其他业务拒绝返回 `Error::OAuthError`，不会被自动重试。Provider 会校验必要的 access token、subject、openid、用户资料字段和 OIDC Discovery/JWKS 字段，响应格式错误直接失败。
@@ -1068,6 +1070,8 @@ LDAP 配置支持 `timeout`，单位为秒，默认 8 秒，用于限制连接�
 
 Token 只接收调用方传入的 `Identity`，不查询用户表，也不创建 Session：
 
+每个应用 Token 都必须指定 `audience`。通常使用应用 ID 或 OIDC `client_id`。签发时传入同一个值，校验时使用 `verify_access` 或 `verify_refresh` 传入期望的值。bridge 不会把一个应用签发的 Token 当成另一个应用的 Token 接受。
+
 ```rust
 use halo::bridge::{token::Token, Identity};
 
@@ -1078,8 +1082,8 @@ let token = Token::new(
     86_400,
 );
 let identity = Identity::new("password", "account-42");
-let (access, refresh) = token.issue_identity(&identity, None, Some("openid".into()))?;
-let claims = token.verify_token(&access)?;
+let (access, refresh) = token.issue_identity("halo-console", &identity, Some("openid".into()))?;
+let claims = token.verify_access("halo-console", &access)?;
 assert_eq!(claims.sub, "account-42");
 // Refresh Token 通过 Flow::refresh_token 轮换，Secrets::claim 保证旧 Token 只能成功一次。
 // 每次轮换不会延长最初签发时设定的 refresh_token_ttl 绝对期限。

@@ -109,15 +109,31 @@ impl SmtpSender {
         &self.config
     }
 
+    /// 检查启用状态下的 SMTP 配置，避免首次发送时才发现缺少必要字段。
+    pub fn validate(&self) -> Result<()> {
+        if !self.config.enabled || self.custom.is_some() {
+            return Ok(());
+        }
+        if self.config.host.trim().is_empty()
+            || self.config.username.trim().is_empty()
+            || self.config.password.trim().is_empty()
+            || self.config.from_email.trim().is_empty()
+        {
+            return Err(Error::EmailFailed(
+                "SMTP configuration is incomplete".into(),
+            ));
+        }
+        match self.config.encryption.to_ascii_lowercase().as_str() {
+            "tls" | "ssl" | "starttls" | "none" => Ok(()),
+            value => Err(Error::EmailFailed(format!(
+                "Unsupported SMTP encryption mode: {value}"
+            ))),
+        }
+    }
+
     /// 是否已启用且有效配置
     pub fn is_active(&self) -> bool {
-        if self.custom.is_some() {
-            return self.config.enabled;
-        }
-        self.config.enabled
-            && !self.config.host.trim().is_empty()
-            && !self.config.username.trim().is_empty()
-            && !self.config.from_email.trim().is_empty()
+        self.config.enabled && self.validate().is_ok()
     }
 
     /// 发送基础 HTML 邮件
@@ -128,6 +144,7 @@ impl SmtpSender {
         html_body: &str,
         plain_text: Option<&str>,
     ) -> Result<()> {
+        self.validate()?;
         if let Some(sender) = &self.custom {
             if !self.config.enabled {
                 if self.config.strict {
@@ -311,11 +328,16 @@ impl SmtpSender {
                     .tls(Tls::Required(tls_params))
                     .credentials(creds)
             }
-            _ => {
-                // 明文连接 (仅用于本地内网测试)
+            "none" => {
+                // 明文连接只在调用方显式配置 none 时启用。
                 AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
                     .port(port)
                     .credentials(creds)
+            }
+            value => {
+                return Err(Error::EmailFailed(format!(
+                    "Unsupported SMTP encryption mode: {value}"
+                )));
             }
         };
 
@@ -358,6 +380,27 @@ mod tests {
             .send_code("test@example.com", "123456", "login", 300)
             .await;
         assert!(matches!(res, Err(Error::EmailFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn test_unknown_encryption_mode_is_rejected() {
+        let sender = SmtpSender::new(SmtpConfig {
+            enabled: true,
+            host: "smtp.example.com".into(),
+            username: "sender@example.com".into(),
+            password: "secret".into(),
+            from_email: "sender@example.com".into(),
+            encryption: "tlsx".into(),
+            ..SmtpConfig::default()
+        });
+
+        let error = sender
+            .send("user@example.com", "subject", "body", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::EmailFailed(message) if message.contains("Unsupported SMTP encryption mode"))
+        );
     }
 
     #[tokio::test]

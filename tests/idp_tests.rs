@@ -313,28 +313,30 @@ fn test_token_issue_and_verify() {
     };
 
     let (access, refresh) = service
-        .issue_tokens(&user, None)
+        .issue_tokens("halo-console", &user)
         .expect("issue tokens failed");
-    let claims = service.verify_token(&access).expect("verify token failed");
+    let claims = service
+        .verify_access("halo-console", &access)
+        .expect("verify token failed");
     assert_eq!(claims.sub, "10001");
     assert_eq!(claims.username, "admin");
 
     let refresh_claims = service
-        .verify_refresh(&refresh)
+        .verify_refresh("halo-console", &refresh)
         .expect("verify refresh failed");
     assert_eq!(refresh_claims.sub, "10001");
 
     let id_token = service
-        .issue_id_token(&user, "client".into(), Some("nonce-1".into()))
+        .issue_id_token("client".into(), &user, Some("nonce-1".into()))
         .expect("issue id token failed");
     assert!(
         service
-            .verify_id(&id_token, "client", Some("nonce-1"))
+            .verify_id("client", &id_token, Some("nonce-1"))
             .is_ok()
     );
     assert!(
         service
-            .verify_id(&id_token, "client", Some("wrong"))
+            .verify_id("client", &id_token, Some("wrong"))
             .is_err()
     );
     let overflow = token::Token::new(
@@ -343,7 +345,7 @@ fn test_token_issue_and_verify() {
         i64::MAX,
         i64::MAX,
     );
-    assert!(overflow.issue_tokens(&user, None).is_err());
+    assert!(overflow.issue_tokens("halo-console", &user).is_err());
 }
 
 #[test]
@@ -377,14 +379,16 @@ fn test_token_issue_and_verify_rs256_and_jwks() {
 
     // 2. 签发并校验 RS256 Token
     let (access, _refresh) = service
-        .issue_tokens(&user, Some("halo-client".into()))
+        .issue_tokens("halo-client", &user)
         .expect("issue rs256 tokens");
-    let claims = service.verify_token(&access).expect("verify rs256 token");
+    let claims = service
+        .verify_access("halo-client", &access)
+        .expect("verify rs256 token");
     assert_eq!(claims.sub, "20002");
     assert_eq!(claims.username, "rs256_user");
 
     let verified_aud = service
-        .verify_audience(&access, "halo-client")
+        .verify_access("halo-client", &access)
         .expect("verify audience");
     assert_eq!(verified_aud.aud, Some("halo-client".to_string()));
 
@@ -1204,7 +1208,7 @@ async fn test_oidc_refresh_rotates_and_consumes_old_token() {
     let service = token::Token::new("refresh-secret-32-bytes-long-enough", "halo", 60, 600);
     let identity = Identity::new("local", "user-7").name("user");
     let (_, refresh) = service
-        .issue_identity(&identity, Some("web".into()), Some("openid".into()))
+        .issue_identity("web", &identity, Some("openid".into()))
         .unwrap();
     let request = oidc::TokenRequest {
         grant_type: "refresh_token".into(),
@@ -1253,8 +1257,8 @@ async fn test_oidc_refresh_rotation_allows_one_concurrent_consumer() {
     let service = token::Token::new("refresh-race-secret-32-bytes-long", "halo", 60, 600);
     let (_, refresh) = service
         .issue_identity(
+            "web",
             &Identity::new("external", "subject-race"),
-            Some("web".into()),
             Some("openid".into()),
         )
         .unwrap();
@@ -1418,10 +1422,10 @@ fn test_custom_claims_token_injection() {
     custom.insert("employee_id".into(), serde_json::json!("HALO-999"));
 
     let (access, _) = service
-        .issue_tokens_with_claims(&user, Some("client-web".into()), Some(custom))
+        .issue_tokens_with_claims("client-web", &user, Some(custom))
         .unwrap();
 
-    let claims = service.verify_token(&access).unwrap();
+    let claims = service.verify_access("client-web", &access).unwrap();
     assert_eq!(claims.sub, "20001");
     assert_eq!(
         claims.custom.get("department").unwrap(),
@@ -1443,7 +1447,7 @@ fn test_custom_claims_cannot_override_reserved_claims() {
     claims.insert("sub".into(), serde_json::json!("attacker"));
     assert!(
         service
-            .issue_identity_with_claims(&identity, None, None, Some(claims))
+            .issue_identity_with_claims("claims", &identity, None, Some(claims))
             .is_err()
     );
 }

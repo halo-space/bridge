@@ -108,13 +108,31 @@ impl SmsSender {
         &self.config
     }
 
-    pub fn is_active(&self) -> bool {
-        if self.custom {
-            return self.config.enabled;
+    /// 检查启用状态下的供应商配置，避免首次发送时才发现模板或密钥缺失。
+    pub fn validate(&self) -> Result<()> {
+        if !self.config.enabled || self.custom {
+            return Ok(());
         }
-        self.config.enabled
-            && !self.config.access_key_id.trim().is_empty()
-            && !self.config.access_key_secret.trim().is_empty()
+        if self.config.access_key_id.trim().is_empty()
+            || self.config.access_key_secret.trim().is_empty()
+        {
+            return Err(Error::SmsFailed("SMS configuration is incomplete".into()));
+        }
+        if self.config.provider.eq_ignore_ascii_case("tencent")
+            && self.config.sdk_app_id.trim().is_empty()
+        {
+            return Err(Error::SmsFailed("Tencent SMS requires sdk_app_id".into()));
+        }
+        if self.config.sign_name.trim().is_empty() || self.config.template_code.trim().is_empty() {
+            return Err(Error::SmsFailed(
+                "SMS configuration requires sign_name and template_code".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.config.enabled && self.validate().is_ok()
     }
 
     pub async fn send_code(&self, phone: &str, code: &str, ttl_secs: u64) -> Result<()> {
@@ -124,17 +142,30 @@ impl SmsSender {
                 self.config.provider
             )));
         }
+        self.validate()?;
         if !self.is_active() {
             if self.config.strict {
                 return Err(Error::SmsFailed(
                     "SMS channel is disabled or incomplete".into(),
                 ));
             }
-            tracing::info!(target: "bridge::sms", "SMS channel is disabled or incomplete, skip delivery: phone={phone}");
+            tracing::info!(
+                target: "bridge::sms",
+                "SMS channel is disabled or incomplete, skip delivery: phone={}",
+                mask_phone(phone)
+            );
             return Ok(());
         }
         self.sender.send(phone, code, ttl_secs).await
     }
+}
+
+fn mask_phone(phone: &str) -> String {
+    let tail = phone.chars().rev().take(4).collect::<Vec<_>>();
+    if tail.len() < 4 {
+        return "***".into();
+    }
+    format!("***{}", tail.into_iter().rev().collect::<String>())
 }
 
 #[cfg(test)]
@@ -146,6 +177,12 @@ mod tests {
         assert_eq!(tencent::normalize_phone("13800138000"), "+8613800138000");
         assert_eq!(tencent::normalize_phone("8613800138000"), "+8613800138000");
         assert_eq!(tencent::normalize_phone("+8613800138000"), "+8613800138000");
+    }
+
+    #[test]
+    fn masks_phone_in_logs() {
+        assert_eq!(mask_phone("13800138000"), "***8000");
+        assert_eq!(mask_phone("123"), "***");
     }
 
     #[tokio::test]

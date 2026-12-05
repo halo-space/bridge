@@ -194,16 +194,16 @@ impl Flow {
             .any(|grant| grant == "refresh_token")
         {
             let (access, refresh) = token.issue_identity(
+                req.client_id.clone(),
                 &auth_code.identity,
-                Some(req.client_id.clone()),
                 Some(auth_code.scope.clone()),
             )?;
             (access, Some(refresh))
         } else {
             (
                 token.issue_access(
+                    req.client_id.clone(),
                     &auth_code.identity,
-                    Some(req.client_id.clone()),
                     Some(auth_code.scope.clone()),
                 )?,
                 None,
@@ -215,8 +215,8 @@ impl Flow {
             .any(|scope| scope == "openid")
         {
             Some(token.issue_id_identity(
-                &auth_code.identity,
                 req.client_id.clone(),
+                &auth_code.identity,
                 auth_code.nonce.clone(),
                 Some(auth_code.scope.clone()),
             )?)
