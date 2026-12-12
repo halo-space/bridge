@@ -19,8 +19,20 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo check --workspace
       - run: cargo check --no-default-features
+      - name: Check each optional feature in isolation
+        run: |
+          for feature in sms mail social enterprise oidc passkey; do
+            cargo check --locked --no-default-features --features "$feature" --all-targets
+          done
       - run: cargo check --no-default-features --features "social,enterprise"
       - run: cargo test --workspace --all-targets
+      - run: cargo test --doc
+      - run: cargo test --no-default-features --all-targets
+      - name: Run examples
+        run: |
+          for example in pipeline_custom pipeline_graph pipeline_linear pipeline_runner provider_pipeline sender_custom; do
+            cargo run --example "$example"
+          done
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --no-default-features --lib -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps

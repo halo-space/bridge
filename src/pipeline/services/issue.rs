@@ -27,7 +27,7 @@ where
                 "expires_in": self.code_ttl,
             })));
         }
-        if kind == "captcha" || kind.starts_with("captcha.") {
+        if kind.starts_with("captcha.") {
             self.allow(node, context, input).await?;
             let captcha_type = captcha_type(kind)?;
             let challenge = self

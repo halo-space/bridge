@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Run {
     #[serde(default)]
     pub run_id: String,
@@ -44,6 +44,17 @@ pub struct Run {
     pub sensitive: BTreeSet<String>,
 }
 
+// 运行状态中可能还有尚未校验的密码、验证码或自定义输入。
+impl std::fmt::Debug for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Run")
+            .field("current", &self.current)
+            .field("steps", &self.steps)
+            .field("denied", &self.denied.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Run {
     /// 设置运行状态的过期时间。调用方应把这个时间同时写入短期存储 TTL。
     pub fn expires_at(mut self, at: i64) -> Self {
@@ -57,38 +68,72 @@ impl Run {
     /// 短期存储，再调用此方法。下一次提交输入时，调用方需要把被清理的
     /// `state`、验证码答案或其他材料重新放入输入数据。
     pub fn clear(&mut self) {
-        for value in self.context.data.values_mut() {
-            let current = std::mem::replace(value, Value::Null);
-            *value = clean(current);
+        let names = &self.sensitive;
+        self.submitted.retain(|node| {
+            self.payloads
+                .get(node)
+                .is_some_and(|data| !contains(data, names))
+        });
+        self.context.meta.retain(|key, _| !private(key, names));
+        for value in self
+            .context
+            .data
+            .values_mut()
+            .chain(std::iter::once(&mut self.context.request))
+            .chain(self.context.meta.values_mut())
+            .chain(self.context.evidence.iter_mut().map(|item| &mut item.data))
+            .chain(self.payloads.values_mut())
+            .chain(self.effects.values_mut().map(|effect| &mut effect.data))
+        {
+            redact(value, names);
         }
-        self.context.request = clean(std::mem::take(&mut self.context.request));
-        self.context.meta.retain(|key, _| !secret_name(key));
-        for value in self.context.meta.values_mut() {
-            let current = std::mem::replace(value, Value::Null);
-            *value = clean(current);
+    }
+
+    // 下游校验节点可能首次声明一个上游输入为敏感字段。已记录的证据也需同步清理。
+    pub(super) fn protect(&mut self, fields: &BTreeMap<String, Field>, data: &Value) {
+        let before = self.sensitive.len();
+        for (name, field) in fields {
+            if field.secret && data.get(name).is_some() {
+                self.sensitive.insert(name.clone());
+            }
         }
-        for item in &mut self.context.evidence {
-            item.data = clean(std::mem::replace(&mut item.data, Value::Null));
+        if self.sensitive.len() != before {
+            for item in &mut self.context.evidence {
+                redact(&mut item.data, &self.sensitive);
+            }
+            for effect in self.effects.values_mut() {
+                redact(&mut effect.data, &self.sensitive);
+            }
         }
-        for value in self.payloads.values_mut() {
-            let current = std::mem::replace(value, Value::Null);
-            *value = clean(current);
+    }
+
+    pub(super) fn clear_completed(&mut self, preserve: Option<&str>) {
+        for node in &self.completed {
+            if preserve == Some(node.as_str()) {
+                continue;
+            }
+            if let Some(value) = self.context.data.get_mut(node) {
+                redact(value, &self.sensitive);
+            }
+            if let Some(value) = self.payloads.get_mut(node) {
+                redact(value, &self.sensitive);
+            }
         }
-        for effect in self.effects.values_mut() {
-            effect.data = clean(std::mem::replace(&mut effect.data, Value::Null));
-        }
-        for value in self.context.data.values_mut() {
-            let current = std::mem::replace(value, Value::Null);
-            *value = clean_names(current, &self.sensitive);
-        }
-        for value in self.payloads.values_mut() {
-            let current = std::mem::replace(value, Value::Null);
-            *value = clean_names(current, &self.sensitive);
-        }
-        for effect in self.effects.values_mut() {
-            let current = std::mem::replace(&mut effect.data, Value::Null);
-            effect.data = clean_names(current, &self.sensitive);
-        }
+    }
+
+    pub(super) fn has_secrets(&self) -> bool {
+        let names = &self.sensitive;
+        self.context.meta.keys().any(|key| private(key, names))
+            || self
+                .context
+                .data
+                .values()
+                .chain(std::iter::once(&self.context.request))
+                .chain(self.context.meta.values())
+                .chain(self.context.evidence.iter().map(|item| &item.data))
+                .chain(self.payloads.values())
+                .chain(self.effects.values().map(|effect| &effect.data))
+                .any(|value| contains(value, names))
     }
 }
 
@@ -121,37 +166,7 @@ impl Serialize for Run {
     where
         S: serde::Serializer,
     {
-        if self.context.data.values().any(contains_secret)
-            || self
-                .context
-                .data
-                .values()
-                .any(|value| contains_names(value, &self.sensitive))
-            || contains_secret(&self.context.request)
-            || self
-                .context
-                .meta
-                .iter()
-                .any(|(key, value)| secret_name(key) || contains_secret(value))
-            || self.payloads.values().any(contains_secret)
-            || self
-                .context
-                .evidence
-                .iter()
-                .any(|item| contains_secret(&item.data))
-            || self
-                .effects
-                .values()
-                .any(|effect| contains_secret(&effect.data))
-            || self
-                .payloads
-                .values()
-                .any(|value| contains_names(value, &self.sensitive))
-            || self
-                .effects
-                .values()
-                .any(|effect| contains_names(&effect.data, &self.sensitive))
-        {
+        if self.has_secrets() {
             return Err(S::Error::custom(
                 "Pipeline Run contains pending authentication material; execute or clear it before persistence",
             ));
@@ -211,79 +226,40 @@ pub enum Progress {
     Done,
 }
 
-pub(crate) fn clean(value: Value) -> Value {
+pub(super) fn clean(mut value: Value, names: &BTreeSet<String>) -> Value {
+    redact(&mut value, names);
+    value
+}
+
+fn redact(value: &mut Value, names: &BTreeSet<String>) {
     match value {
-        Value::Object(mut object) => {
-            object.retain(|key, _| !secret_name(key));
+        Value::Object(object) => {
+            object.retain(|key, _| !private(key, names));
             for value in object.values_mut() {
-                let current = std::mem::replace(value, Value::Null);
-                *value = clean(current);
+                redact(value, names);
             }
-            Value::Object(object)
         }
-        Value::Array(values) => Value::Array(values.into_iter().map(clean).collect()),
-        value => value,
+        Value::Array(values) => {
+            for value in values {
+                redact(value, names);
+            }
+        }
+        _ => {}
     }
 }
 
-pub(crate) fn clean_fields(value: Value, fields: &BTreeMap<String, Field>) -> Value {
-    match value {
-        Value::Object(mut object) => {
-            object.retain(|key, _| !fields.get(key).is_some_and(|field| field.secret));
-            for value in object.values_mut() {
-                let current = std::mem::replace(value, Value::Null);
-                *value = clean_fields(current, fields);
-            }
-            Value::Object(object)
-        }
-        Value::Array(values) => Value::Array(
-            values
-                .into_iter()
-                .map(|value| clean_fields(value, fields))
-                .collect(),
-        ),
-        value => value,
-    }
-}
-
-pub(crate) fn clean_names(value: Value, names: &BTreeSet<String>) -> Value {
-    match value {
-        Value::Object(mut object) => {
-            object.retain(|key, _| !names.contains(key));
-            for value in object.values_mut() {
-                let current = std::mem::replace(value, Value::Null);
-                *value = clean_names(current, names);
-            }
-            Value::Object(object)
-        }
-        Value::Array(values) => Value::Array(
-            values
-                .into_iter()
-                .map(|value| clean_names(value, names))
-                .collect(),
-        ),
-        value => value,
-    }
-}
-
-pub(crate) fn contains_secret(value: &Value) -> bool {
+fn contains(value: &Value, names: &BTreeSet<String>) -> bool {
     match value {
         Value::Object(object) => object
             .iter()
-            .any(|(key, value)| secret_name(key) || contains_secret(value)),
-        Value::Array(values) => values.iter().any(contains_secret),
+            .any(|(key, value)| private(key, names) || contains(value, names)),
+        Value::Array(values) => values.iter().any(|value| contains(value, names)),
         _ => false,
     }
 }
 
-pub(crate) fn contains_names(value: &Value, names: &BTreeSet<String>) -> bool {
-    match value {
-        Value::Object(object) => object
-            .iter()
-            .any(|(key, value)| names.contains(key) || contains_names(value, names)),
-        Value::Array(values) => values.iter().any(|value| contains_names(value, names)),
-        _ => false,
-    }
+pub(super) fn private(name: &str, names: &BTreeSet<String>) -> bool {
+    names.contains(name) || secret_name(name)
 }
 
 pub(crate) fn secret_name(name: &str) -> bool {

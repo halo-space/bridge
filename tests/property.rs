@@ -8,11 +8,11 @@ proptest! {
     #[test]
     fn context_validation_is_bounded(text in "[a-zA-Z0-9]{0,9000}") {
         let context = Context {
-            request: json!({"value": text}),
+            request: json!({"value": &text}),
             ..Context::default()
         };
         let result = context.validate();
-        prop_assert!(result.is_ok() || result.is_err());
+        prop_assert_eq!(result.is_ok(), text.len()<=8*1024);
     }
 
     #[test]
@@ -25,7 +25,7 @@ proptest! {
         };
         let cards = halo::bridge::Cards::new();
         let result = config.compile_with(&cards);
-        prop_assert!(result.is_ok() || result.is_err());
+        prop_assert!(result.is_err());
     }
 
     #[test]

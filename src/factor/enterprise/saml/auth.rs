@@ -1,4 +1,4 @@
-use super::{SamlAssertion, SamlConfig, Trust};
+use super::{Config, SamlAssertion, Trust};
 use crate::error::{Error, Result};
 use crate::types::Identity;
 use base64::Engine as _;
@@ -60,7 +60,7 @@ pub struct SamlAuth {
 
 impl SamlAuth {
     /// Build an adapter from caller-provided IdP metadata and endpoint policy.
-    pub fn new(config: &SamlConfig) -> Result<Self> {
+    pub fn new(config: &Config) -> Result<Self> {
         let idp_entity = EntityId::try_new(config.idp_entity_id.clone())
             .map_err(|e| Error::OAuthError(format!("Invalid SAML IdP entity: {e}")))?;
         let idp = match &config.trust {

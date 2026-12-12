@@ -4,9 +4,11 @@ Bridge 是一个面向企业登录认证的 Rust 能力库。它提供密码、�
 
 完整使用方式见 [USAGE.md](https://github.com/halo-space/bridge/blob/main/USAGE.md)。
 
+**升级到 0.5.0** 时需要调整部分公共 API。身份源配置使用所在模块的 `Config`，例如 `github::Config`。`Card.fields` 和 `Code::code()` 保持原名。先按[迁移说明](https://github.com/halo-space/bridge/blob/main/USAGE.md#升级到-050)更新调用代码，再处理仍在进行的登录。旧流程与新配置校验值不匹配时，需要重新开始登录。
+
 ```toml
 [dependencies]
-halo = { package = "halo-bridge", version = "0.4" }
+halo = { package = "halo-bridge", version = "0.5" }
 ```
 
 默认启用 `full` feature。只需要核心 Pipeline、类型和算法时，可以使用 `default-features = false`；邮件、短信、社交、企业、Passkey 和外部 OIDC Provider 能力分别由 `mail`、`sms`、`social`、`enterprise`、`passkey`、`oidc` feature 控制。
@@ -44,8 +46,15 @@ src/
 ├── pipeline/               # 统一登录流程：节点、顺序、分支和执行状态
 │   ├── model.rs            # 节点、上下文、事件和执行器接口
 │   ├── run.rs              # 可恢复运行状态和进度
-│   ├── engine.rs           # 图调度、汇聚、重试和执行
-│   ├── config.rs           # 配置检查和能力输入说明
+│   ├── engine.rs           # 开始流程和提交节点结果
+│   ├── graph.rs            # 检查图、回边和节点上限
+│   ├── route.rs            # 分支选择和汇聚
+│   ├── contract.rs         # 输入和输出字段检查
+│   ├── execute.rs          # 调用 Runner 和处理重试
+│   ├── effect.rs           # 单次副作用和调用方的租约
+│   ├── restore.rs          # 恢复已保存的 Run
+│   ├── config.rs           # 注册能力和编译配置
+│   ├── schema.rs           # 生成页面配置说明
 │   └── services/           # 内置认证能力的执行实现
 ├── audit.rs                # 安全审计事件模型
 ├── risk.rs                 # 风险评分和阻断决策
@@ -114,9 +123,9 @@ pub trait Limits { /* 发送、验证频控和失败锁定 */ }
 
 `Passkeys::update` 会带上旧计数器，只有旧值匹配时才允许更新，用来防止同一个 Passkey 被并发重复使用。`Secrets::take_if` 用于“检查内容并立即删除”，这两个动作必须在存储中一次完成，不能拆成两个并发不安全的操作。
 
-Pipeline 的 `Services` 是 bridge 提供的可选默认适配器，不是能力边界。调用方可以完全替换用户名密码、验证码、TOTP、Passkey、社交和企业认证的实现；`Fallback` 会优先使用调用方处理器，再回退到默认适配器。
+`Services` 提供一组可选的内置节点。调用方可以用自己的 `Runner` 实现任一登录方式，也可以通过 `Fallback` 只替换部分节点。
 
-`Services::new(...)` 默认使用不限制的 `Noop`。需要频控时，调用方通过 `.limits(store)` 注入自己的 `Limits` 实现；节点 `args` 中同时配置 `limit` 和 `window` 后才会启用限制，例如 `{"limit": 5, "window": 60, "lock": 900}`。短信、邮件和验证码的发送节点会先调用 `allow`，密码、验证码和 TOTP 的校验节点在成功后调用 `reset`，失败后调用 `count`。`allow` 负责当前节点的执行窗口，`count` 和 `reset` 负责连续认证失败与锁定。key、计数、锁定时间和业务命名空间都由调用方存储实现负责。
+`Services::new(...)` 默认使用不限制的 `Noop`。需要频控时，调用方通过 `.limits(store)` 注入自己的 `Limits` 实现；节点 `args` 中同时配置 `limit` 和 `window` 后才会启用限制，例如 `{"limit": 5, "window": 60, "lock": 900}`。短信、邮件和验证码的发送节点会先调用 `allow`，密码、验证码和 TOTP 的校验节点在成功后调用 `reset`，认证被拒绝后调用 `count`。存储或网络故障不会增加用户的失败次数。`allow` 负责当前节点的执行窗口，`count` 和 `reset` 负责连续认证失败与锁定。key、计数、锁定时间和业务命名空间都由调用方存储实现负责。
 
 页面配置使用固定能力码；自定义能力使用 `custom.*` 命名空间，例如 `custom.card`，并且必须先注册后才能被页面引用。
 
@@ -124,13 +133,13 @@ Pipeline 的 `Services` 是 bridge 提供的可选默认适配器，不是能力
 
 页面配置通过 `PipelineConfig` 编译，并使用 `Cards` 校验固定能力码；自定义能力例如 `custom.card` 必须先注册。节点的 `args` 会传给用户自己的 `Runner`。
 
-`Input` 节点也需要注册能力码。能力注册时声明的 `input` 字段会自动写入节点，认证请求只能提交这些字段。Pipeline 配置不再重复保存字段列表。
+`Input` 节点也需要注册能力码。编译时，Bridge 将 `Card.fields` 写入 `Node.input`。页面按 `Progress::Need.fields` 收集输入，保存节点时只引用能力码。
 
 `Cards::schema()` 会生成页面编辑器需要的字段说明：可以选择哪些能力、每个能力需要哪些固定输入字段和参数、会返回哪些输出字段，以及哪些字段必须保密。输入字段和输出字段在能力注册时固定，Pipeline 配置只引用能力码，不再重复保存输入字段列表。编译配置时会检查参数类型、未知参数和保密引用。页面里只保存类似 `secret("...")` 的引用，真实密钥由应用层读取。
 
 发布配置前可以调用 `Cards::run` 检查当前执行器是否支持所有步骤；它只做发布前检查，真正登录仍由 `Pipeline::run` 执行。
 
-配置编译后会带上版本和校验值，已经开始的登录会继续使用原来的配置。`Context` 用来传递本次请求、客户端平台和身份源信息。
+恢复时，Bridge 会检查图、步数上限和使用到的能力定义。应用可以保留原配置供旧流程完成，或者让用户重新开始。`Context` 用来传递本次请求、客户端平台和身份源信息。
 
 所有可替换节点都通过 trait 扩展。内置短信使用 `SmsSender` 门面和 `Sender` 适配器；腾讯云使用 API 3.0 `SendSms` 与 TC3-HMAC-SHA256，其他供应商可以实现 `Sender` 后通过 `SmsSender::with` 接入。Pipeline 的自定义节点使用 `Runner`，可通过 `Fallback` 在保留内置能力的同时增加自己的社交、企业或业务认证逻辑。
 
@@ -177,13 +186,15 @@ cargo run --example pipeline_linear
 cargo run --example pipeline_graph
 cargo run --example pipeline_runner
 cargo run --example pipeline_custom
+cargo run --example provider_pipeline
 cargo run --example sender_custom
 ```
 
-- `pipeline_linear`：手机号验证码、密码加 TOTP、密码加 Passkey
+- `pipeline_linear`：手机号加滑块和短信验证码、密码加 TOTP
 - `pipeline_graph`：风险分支、All 汇聚、Any 汇聚
-- `pipeline_runner`：调用方 Runner 执行节点
-- `pipeline_custom`：用户自己的用户名密码实现覆盖默认节点
+- `pipeline_runner`：分别检查账号密码通过和拒绝的结果
+- `pipeline_custom`：自定义密码校验和备用审计执行器
+- `provider_pipeline` 在本机模拟 GitHub 授权码交换与资料读取
 - `sender_custom`：用户自己的短信供应商适配器
 
 基于内置能力的完整手机号验证码流程见 `tests/pipeline_services.rs`，覆盖滑块校验、验证码签发、短信发送、短信校验和审计写入。

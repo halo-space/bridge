@@ -1,11 +1,11 @@
-use super::SocialProfile;
+use super::Profile;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct WechatConfig {
+pub struct Config {
     pub app_id: String,
     #[serde(default, skip_serializing)]
     pub app_secret: String,
@@ -13,13 +13,13 @@ pub struct WechatConfig {
 }
 
 pub struct Wechat {
-    config: WechatConfig,
+    config: Config,
     api: String,
     timeout: Duration,
 }
 
 impl Wechat {
-    pub fn new(config: WechatConfig) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
             config,
             api: "https://api.weixin.qq.com".into(),
@@ -53,8 +53,8 @@ impl Wechat {
         Ok(format!("{}#wechat_redirect", u))
     }
 
-    /// 从微信 sns/userinfo 响应解析为标准化 SocialProfile
-    pub fn parse(user_json: &serde_json::Value) -> Result<SocialProfile> {
+    /// 从微信 sns/userinfo 响应解析为标准化 Profile
+    pub fn parse(user_json: &serde_json::Value) -> Result<Profile> {
         let openid = user_json["openid"]
             .as_str()
             .ok_or_else(|| Error::OAuthError("Missing WeChat openid".into()))?
@@ -64,7 +64,7 @@ impl Wechat {
         let nickname = user_json["nickname"].as_str().map(|s| s.to_string());
         let avatar = user_json["headimgurl"].as_str().map(|s| s.to_string());
 
-        Ok(SocialProfile {
+        Ok(Profile {
             provider: "wechat".into(),
             openid,
             unionid,
@@ -78,7 +78,7 @@ impl Wechat {
     }
 
     /// 使用 authorization_code 换取 access_token 并读取微信用户资料。
-    pub async fn exchange_code_for_profile(&self, code: &str) -> Result<SocialProfile> {
+    pub async fn exchange_code_for_profile(&self, code: &str) -> Result<Profile> {
         let http = crate::pkg::http::client(self.timeout)?;
         let mut token_url = Url::parse(&format!(
             "{}/sns/oauth2/access_token",

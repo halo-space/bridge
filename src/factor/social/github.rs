@@ -1,11 +1,11 @@
-use super::SocialProfile;
+use super::Profile;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct GithubConfig {
+pub struct Config {
     pub client_id: String,
     #[serde(default, skip_serializing)]
     pub client_secret: String,
@@ -13,14 +13,14 @@ pub struct GithubConfig {
 }
 
 pub struct Github {
-    config: GithubConfig,
+    config: Config,
     auth: String,
     api: String,
     timeout: Duration,
 }
 
 impl Github {
-    pub fn new(config: GithubConfig) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
             config,
             auth: "https://github.com".into(),
@@ -66,8 +66,8 @@ impl Github {
         Ok(u.to_string())
     }
 
-    /// 从 GitHub API 返回的用户信息解析为标准化 SocialProfile
-    pub fn parse(user_json: &serde_json::Value) -> Result<SocialProfile> {
+    /// 从 GitHub API 返回的用户信息解析为标准化 Profile
+    pub fn parse(user_json: &serde_json::Value) -> Result<Profile> {
         let id = user_json["id"]
             .as_i64()
             .map(|i| i.to_string())
@@ -79,7 +79,7 @@ impl Github {
         let email = user_json["email"].as_str().map(|s| s.to_string());
         let avatar = user_json["avatar_url"].as_str().map(|s| s.to_string());
 
-        Ok(SocialProfile {
+        Ok(Profile {
             provider: "github".into(),
             openid: id,
             unionid: None,
@@ -97,7 +97,7 @@ impl Github {
         &self,
         code: &str,
         redirect_uri: &str,
-    ) -> Result<SocialProfile> {
+    ) -> Result<Profile> {
         let http = crate::pkg::http::client(self.timeout)?;
 
         // 1. 换取 access_token
@@ -140,7 +140,7 @@ impl Github {
         let user_resp = http
             .get(format!("{}/user", self.api.trim_end_matches('/')))
             .header("Authorization", format!("Bearer {access_token}"))
-            .header("User-Agent", "Halo-IdP")
+            .header("User-Agent", "Halo-Bridge")
             .header("Accept", "application/json")
             .send()
             .await
@@ -159,7 +159,7 @@ impl Github {
             && let Ok(emails_resp) = http
                 .get(format!("{}/user/emails", self.api.trim_end_matches('/')))
                 .header("Authorization", format!("Bearer {access_token}"))
-                .header("User-Agent", "Halo-IdP")
+                .header("User-Agent", "Halo-Bridge")
                 .header("Accept", "application/json")
                 .send()
                 .await

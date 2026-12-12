@@ -98,16 +98,12 @@ impl Token {
     }
 
     /// 为认证通过的用户签发标准 Access Token 与 Refresh Token (自动匹配 HS256 或 RS256)
-    pub fn issue_tokens(
-        &self,
-        audience: impl Into<String>,
-        user: &User,
-    ) -> Result<(String, String)> {
-        self.issue_tokens_with_claims(audience, user, None)
+    pub fn issue(&self, audience: impl Into<String>, user: &User) -> Result<(String, String)> {
+        self.issue_with_claims(audience, user, None)
     }
 
     /// 签发携带自定义扩展 Claims 字段的 Tokens (支持工号、部门等动态 Claims)
-    pub fn issue_tokens_with_claims(
+    pub fn issue_with_claims(
         &self,
         audience: impl Into<String>,
         user: &User,

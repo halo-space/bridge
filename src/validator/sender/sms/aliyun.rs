@@ -22,7 +22,7 @@ impl Aliyun {
     }
 }
 impl Sender for Aliyun {
-    fn send<'a>(&'a self, phone: &'a str, code: &'a str, _ttl_secs: u64) -> BoxFuture<'a> {
+    fn send<'a>(&'a self, phone: &'a str, code: &'a str, _ttl: u64) -> BoxFuture<'a> {
         Box::pin(async move {
             let endpoint = self
                 .config
@@ -69,7 +69,9 @@ impl Sender for Aliyun {
                 .get(format!("https://{endpoint}?{query}"))
                 .send()
                 .await
-                .map_err(|e| Error::SmsFailed(format!("Aliyun SMS request failed: {e}")))?;
+                .map_err(|e| {
+                    Error::SmsFailed(format!("Aliyun SMS request failed: {}", e.without_url()))
+                })?;
             let status = response.status();
             let bytes = crate::pkg::http::body(response, "Aliyun SMS")
                 .await

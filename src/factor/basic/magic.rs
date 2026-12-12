@@ -11,7 +11,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// 邮件免密魔术链接配置
 #[derive(Clone, Serialize, Deserialize)]
-pub struct MagicLinkConfig {
+pub struct Config {
     /// 前端消费魔术链接的基础回调地址，如 `<https://auth.halo.com/api/v1/auth/magic-callback>`。
     pub base_url: String,
     /// 签名密钥 (建议 32 字节以上随机强密钥)
@@ -19,7 +19,7 @@ pub struct MagicLinkConfig {
     pub signing_secret: String,
     /// 魔术链接有效期 (秒), 默认 900 秒 (15 分钟)
     #[serde(default = "default_ttl")]
-    pub ttl_seconds: u64,
+    pub ttl: u64,
 }
 
 fn default_ttl() -> u64 {
@@ -34,19 +34,19 @@ fn default_signing_secret() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
 }
 
-impl Default for MagicLinkConfig {
+impl Default for Config {
     fn default() -> Self {
         Self {
             base_url: "https://halo.local/auth/magic-verify".to_string(),
             signing_secret: default_signing_secret(),
-            ttl_seconds: 900,
+            ttl: 900,
         }
     }
 }
 
 /// 魔术链接载荷信息
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MagicLinkPayload {
+pub struct Payload {
     /// 唯一标识 JTI, 便于单次消费防重放标记
     pub jti: String,
     /// 目标用户邮箱
@@ -65,12 +65,12 @@ pub struct MagicLinkPayload {
 
 /// 生成已签名的 Magic Link。
 pub(crate) fn issue(
-    config: &MagicLinkConfig,
+    config: &Config,
     email: &str,
     subject: Option<&str>,
     action: &str,
     redirect_to: Option<&str>,
-) -> Result<(String, String, MagicLinkPayload)> {
+) -> Result<(String, String, Payload)> {
     if config.signing_secret.trim().len() < 32 {
         return Err(Error::MagicLinkError(
             "Magic link signing secret must contain at least 32 characters".into(),
@@ -79,14 +79,14 @@ pub(crate) fn issue(
     if email.trim().is_empty() {
         return Err(Error::MagicLinkError("Email cannot be empty".to_string()));
     }
-    if config.ttl_seconds == 0 {
+    if config.ttl == 0 {
         return Err(Error::MagicLinkError(
             "Magic link TTL must be positive".into(),
         ));
     }
 
     let now = now();
-    let payload = MagicLinkPayload {
+    let payload = Payload {
         jti: Uuid::new_v4().to_string(),
         email: email.trim().to_lowercase(),
         subject: subject.map(str::to_string),
@@ -94,7 +94,7 @@ pub(crate) fn issue(
         redirect_to: redirect_to.map(str::to_string),
         iat: now,
         exp: now
-            .checked_add(config.ttl_seconds)
+            .checked_add(config.ttl)
             .ok_or_else(|| Error::MagicLinkError("Magic link TTL is too large".into()))?,
     };
     let payload_json = serde_json::to_string(&payload)
@@ -122,7 +122,7 @@ pub(crate) fn issue(
 }
 
 /// 校验已签名 Magic Link 并返回载荷。
-pub(crate) fn verify(config: &MagicLinkConfig, token: &str) -> Result<MagicLinkPayload> {
+pub(crate) fn verify(config: &Config, token: &str) -> Result<Payload> {
     if config.signing_secret.trim().len() < 32 {
         return Err(Error::MagicLinkError(
             "Magic link signing secret must contain at least 32 characters".into(),
@@ -143,7 +143,7 @@ pub(crate) fn verify(config: &MagicLinkConfig, token: &str) -> Result<MagicLinkP
     let payload_bytes = BASE64_URL_SAFE_NO_PAD
         .decode(payload_b64)
         .map_err(|_| Error::MagicLinkError("Invalid base64 in payload".into()))?;
-    let payload: MagicLinkPayload = serde_json::from_slice(&payload_bytes)
+    let payload: Payload = serde_json::from_slice(&payload_bytes)
         .map_err(|e| Error::MagicLinkError(format!("Invalid magic token payload: {e}")))?;
     if now() >= payload.exp {
         return Err(Error::MagicLinkError("Magic link has expired".into()));
@@ -151,11 +151,11 @@ pub(crate) fn verify(config: &MagicLinkConfig, token: &str) -> Result<MagicLinkP
     Ok(payload)
 }
 
-pub(crate) fn ttl(payload: &MagicLinkPayload) -> u64 {
+pub(crate) fn ttl(payload: &Payload) -> u64 {
     payload.exp.saturating_sub(now()).max(1)
 }
 
-pub(crate) fn key(payload: &MagicLinkPayload) -> String {
+pub(crate) fn key(payload: &Payload) -> String {
     format!("magic:{}", payload.jti)
 }
 

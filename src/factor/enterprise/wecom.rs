@@ -5,7 +5,7 @@ use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct WecomConfig {
+pub struct Config {
     pub corp_id: String,
     pub agent_id: String,
     #[serde(default, skip_serializing)]
@@ -13,13 +13,13 @@ pub struct WecomConfig {
 }
 
 pub struct Wecom {
-    config: WecomConfig,
+    config: Config,
     api: String,
     timeout: Duration,
 }
 
 impl Wecom {
-    pub fn new(config: WecomConfig) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
             config,
             api: "https://qyapi.weixin.qq.com".into(),

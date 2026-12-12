@@ -40,15 +40,11 @@ impl Notify {
         target: &str,
         code: &str,
         scene: &str,
-        ttl_seconds: u64,
+        ttl: u64,
     ) -> Result<()> {
         match channel {
-            NotifyChannel::Email => {
-                self.mailer
-                    .send_code(target, code, scene, ttl_seconds)
-                    .await
-            }
-            NotifyChannel::Sms => self.sms.send_code(target, code, ttl_seconds).await,
+            NotifyChannel::Email => self.mailer.send_code(target, code, scene, ttl).await,
+            NotifyChannel::Sms => self.sms.send_code(target, code, ttl).await,
         }
     }
 

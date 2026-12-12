@@ -2,6 +2,24 @@
 
 这份计划记录 bridge 的能力和架构收口项。每项完成后必须同时更新代码、测试、USAGE 和 README，再勾选对应项目。
 
+## 当前修复计划
+
+范围限于 Bridge。调用方负责存储、请求去重、业务身份、租户、Session 和权限。
+保留 `Card.fields` 与 `Code::code()`，`Node.input` 是节点唯一的输入契约。
+
+- [x] 1. 修复图执行。覆盖不同长度的 All 和 Any、条件路由、循环、输入继承、恢复和执行前的版本检查。
+- [x] 2. 修复认证状态。覆盖可信时间、敏感字段、锁定计数、重试和取消，检查内置能力与组合 Runner。
+- [x] 3. 拆分图、路由、契约、执行和副作用处理，复用索引和校验结果。保持 Pipeline 作为唯一编排入口。
+- [x] 4. 按模块简化公共名称，统一导出，不添加旧名别名。
+- [x] 5. 同步页面 Schema、手册和示例，运行默认及最小功能测试、Clippy、文档检查、独立示例和基准。
+
+### 本地验收
+
+- 默认功能 137 项测试通过，关闭默认功能后 70 项通过，仅启用短信时 53 项单元测试通过。另有 2 个 Rust 文档示例和 6 个独立示例运行通过。
+- 分别检查 `sms`、`mail`、`social`、`enterprise`、`oidc` 和 `passkey` 的独立构建。修复单独启用短信时 HTTP 模块缺失的问题，补充请求错误隐藏 URL 和分块响应超限的回归测试。
+- 直接提取使用手册中的能力注册、密码 Runner、三节点 JSON 和 Magic Link 片段编译验证。GitHub 示例通过本机模拟接口完成授权码交换和资料读取。
+- Rust 1.100.0 下通过格式、工作区检查、最小功能、`social,enterprise`、全功能、Clippy、Rustdoc 和差异检查。Rust 1.91.0 下通过格式检查、全功能和最小功能编译及 Clippy 检查。
+- `pipeline` 和 `security` 两组基准通过。相同机器的 10,000 轮 Pipeline 本地测试中，修改前平均每轮 13.269 µs，修改后 8.287 µs。这是模拟 Runner 的单次采样，不包含外部服务耗时。
 
 ## 本次收口记录
 
@@ -133,12 +151,12 @@ bridge 不新增 RBAC、业务用户中心、Session 管理和租户字段。
 - [x] TOTP 支持调用方配置算法、位数、周期和允许偏移。
 - [x] TOTP Secret 增加绑定、启用、停用和替换时的调用方存储契约说明。
 
-### 11. Pipeline 输入契约收口
+### Pipeline 输入契约
 
 - [x] 删除 `Node` 和 `NodeConfig` 的重复 `fields` 字段。
 - [x] 由 `Node.input` 作为唯一输入契约，`Node.output` 继续描述 Runner 输出。
 - [x] `Progress::Need.fields` 从当前节点的 `input` 自动生成，覆盖 Input 和 Verify 节点。
-- [x] 页面、应用配置、示例、测试和使用手册不再生成或保存节点 `fields`。
+- [x] Bridge 导出的 Schema、示例、测试和使用手册不再生成或保存节点 `fields`。
 
 ### 8. Passkey 状态和存储闭环
 
@@ -194,8 +212,8 @@ bridge 不新增 RBAC、业务用户中心、Session 管理和租户字段。
 - [x] 增加 CI、MSRV、clippy、rustdoc、依赖安全检查和 feature 矩阵。
 - [x] SAML 已迁移到 `saml-rs` 0.8 的 AWS-LC 后端；bridge 自有 RSA 已迁移到 `sad-rsa`，测试不再直接依赖旧 RSA 包。
 - [x] 已升级 `sad-rsa` 到 `0.10.6`，并保持 `lettre` 和 `url` 使用修复公告后的版本。
-- [x] 已评估 Passkey 替代库和直接替换 RSA 版本；`webauthn-rs` 0.6.2 仍是当前成熟实现，`crypto-glue` 固定依赖 RSA 预发布 API，直接替换会破坏依赖特性和认证链，暂不引入不成熟替代库。
-- 上游 Passkey RSA 和 SAML `chrono` 依赖属于第三方依赖记录，不纳入 bridge 计划和完成条件。
+- [x] 升级 `webauthn-rs` 到 0.6.3，`crypto-glue` 0.2.3 已使用稳定版 `rsa` 0.10.0。
+- [x] 更新邮件、JSON 和签名相关依赖。0.5.0 锁文件通过 `cargo audit`，未报告漏洞或已撤回版本。SAML 间接依赖的 `chrono` 仍有停止维护提示。
 - [x] SAML 元数据的信任策略改为调用方显式选择；生产入口使用固定证书签名，未签名模式只能作为明确的兼容选项。
 - [x] SAML `Tracker` 增加发起时间和过期边界，恢复时由 bridge 校验有效期；调用方 TTL 仍用于清理存储。
 - [x] bridge 自有时间逻辑已迁移到 `jiff`。SAML 的 `chrono` 仅是上游间接依赖，不属于 bridge 自有代码。

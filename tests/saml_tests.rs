@@ -1,4 +1,4 @@
-use halo::factor::enterprise::{Dispatch, SamlAuth, SamlConfig, Trust};
+use halo::factor::enterprise::{Dispatch, SamlAuth, Trust};
 use saml::InMemoryReplayCache;
 use std::time::SystemTime;
 
@@ -8,7 +8,7 @@ const SP_ENTITY: &str = "https://sp.example.com/bridge";
 const SP_ACS: &str = "https://sp.example.com/bridge/acs";
 
 fn auth() -> SamlAuth {
-    SamlAuth::new(&SamlConfig {
+    SamlAuth::new(&halo::bridge::factor::enterprise::saml::Config {
         idp_entity_id: IDP_ENTITY.into(),
         idp_sso_url: IDP_SSO.into(),
         metadata: include_str!("fixtures/saml_metadata.xml").into(),
@@ -47,7 +47,7 @@ fn invalid_response_is_rejected() {
 
 #[test]
 fn signed_metadata_requires_a_valid_signature() {
-    let config = SamlConfig {
+    let config = halo::bridge::factor::enterprise::saml::Config {
         idp_entity_id: IDP_ENTITY.into(),
         idp_sso_url: IDP_SSO.into(),
         metadata: include_str!("fixtures/saml_metadata.xml").into(),

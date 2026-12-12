@@ -1,24 +1,24 @@
-use super::SocialProfile;
+use super::Profile;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct FeishuConfig {
+pub struct Config {
     pub app_id: String,
     #[serde(default, skip_serializing)]
     pub app_secret: String,
 }
 
 pub struct Feishu {
-    config: FeishuConfig,
+    config: Config,
     api: String,
     timeout: Duration,
 }
 
 impl Feishu {
-    pub fn new(config: FeishuConfig) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
             config,
             api: "https://open.feishu.cn".into(),
@@ -49,8 +49,8 @@ impl Feishu {
         Ok(u.to_string())
     }
 
-    /// 从飞书 authen/v1/user_info 解析为标准化 SocialProfile
-    pub fn parse(user_json: &serde_json::Value) -> Result<SocialProfile> {
+    /// 从飞书 authen/v1/user_info 解析为标准化 Profile
+    pub fn parse(user_json: &serde_json::Value) -> Result<Profile> {
         let data = if user_json.get("data").is_some() {
             &user_json["data"]
         } else {
@@ -68,7 +68,7 @@ impl Feishu {
         let phone = data["mobile"].as_str().map(|s| s.to_string());
         let avatar = data["avatar_url"].as_str().map(|s| s.to_string());
 
-        Ok(SocialProfile {
+        Ok(Profile {
             provider: "feishu".into(),
             openid: open_id,
             unionid: union_id,
@@ -86,7 +86,7 @@ impl Feishu {
         &self,
         code: &str,
         _redirect_uri: &str,
-    ) -> Result<SocialProfile> {
+    ) -> Result<Profile> {
         let http = crate::pkg::http::client(self.timeout)?;
 
         // 1. 获取 app_access_token

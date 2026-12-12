@@ -5,20 +5,20 @@ use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct DingtalkConfig {
+pub struct Config {
     pub client_id: String,
     #[serde(default, skip_serializing)]
     pub client_secret: String,
 }
 
 pub struct Dingtalk {
-    config: DingtalkConfig,
+    config: Config,
     api: String,
     timeout: Duration,
 }
 
 impl Dingtalk {
-    pub fn new(config: DingtalkConfig) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
             config,
             api: "https://api.dingtalk.com".into(),

@@ -3,9 +3,11 @@ use halo::bridge::{BoxFuture, Sender, SmsConfig, SmsSender};
 struct CompanySms;
 
 impl Sender for CompanySms {
-    fn send<'a>(&'a self, phone: &'a str, code: &'a str, ttl_secs: u64) -> BoxFuture<'a> {
+    fn send<'a>(&'a self, phone: &'a str, code: &'a str, ttl: u64) -> BoxFuture<'a> {
         Box::pin(async move {
-            println!("company sms: phone={phone}, code={code}, ttl={ttl_secs}s");
+            // 真实接入时在这里调用供应商接口。日志只记录投递结果。
+            assert!(!phone.is_empty() && !code.is_empty() && ttl > 0);
+            println!("模拟短信投递完成");
             Ok(())
         })
     }
@@ -16,8 +18,6 @@ async fn main() -> halo::Result<()> {
     let sender = SmsSender::with(
         SmsConfig {
             enabled: true,
-            access_key_id: "company".into(),
-            access_key_secret: "company".into(),
             ..SmsConfig::default()
         },
         CompanySms,

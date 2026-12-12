@@ -222,7 +222,7 @@ impl SmtpSender {
     }
 
     /// 发送 6 位安全身份核验验证码
-    pub async fn send_code(&self, to: &str, code: &str, scene: &str, ttl_secs: u64) -> Result<()> {
+    pub async fn send_code(&self, to: &str, code: &str, scene: &str, ttl: u64) -> Result<()> {
         let (scene_label, scene_desc) = match scene {
             "login" | "login_sms" => ("登录验证", "用于验证您的身份并登录企业控制台"),
             "register" => ("账号注册", "用于激活并完成您的新账号注册"),
@@ -231,7 +231,7 @@ impl SmtpSender {
             _ => ("安全验证", "用于完成企业安全基线核验"),
         };
 
-        let expire_mins = (ttl_secs / 60).max(1);
+        let expire_mins = (ttl / 60).max(1);
         // 验证码只放在邮件正文。主题会进入 SMTP、网关和邮件客户端日志，不能携带认证材料。
         let subject = format!("【Halo Space】{}动态验证码", scene_label);
 

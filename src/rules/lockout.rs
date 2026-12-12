@@ -17,7 +17,7 @@ pub struct Policy {
     /// 最大允许连续失败次数 (超过后锁定账号)
     pub max_failed_attempts: u32,
     /// 锁定持续秒数 (默认 900 秒 = 15 分钟)
-    pub lockout_seconds: u64,
+    pub lockout: u64,
     /// 触发人机验证的失败次数阈值 (例如连续输错 3 次即要求验证码)
     pub captcha_threshold: u32,
 }
@@ -26,7 +26,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             max_failed_attempts: 5,
-            lockout_seconds: 900,
+            lockout: 900,
             captcha_threshold: 3,
         }
     }
@@ -49,7 +49,7 @@ impl Policy {
         // 2. 检查是否超过最大失败上限
         if failed_attempts >= self.max_failed_attempts {
             return Decision::Locked {
-                remaining_seconds: self.lockout_seconds,
+                remaining_seconds: self.lockout,
             };
         }
 

@@ -1,3 +1,4 @@
+use super::contract::{is_kind, matches_kind};
 use super::{Edge, Field, Join, Node, Pipeline, Runner};
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -29,23 +30,23 @@ pub struct NodeConfig {
     pub id: String,
     #[serde(rename = "type")]
     pub op: Op,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub args: Value,
     #[serde(default)]
     pub edges: Vec<EdgeConfig>,
     #[serde(default)]
     pub join: Join,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
     #[serde(default)]
     pub once: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
     #[serde(default)]
     pub retries: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency: Option<String>,
 }
 
@@ -55,7 +56,7 @@ pub struct PipelineConfig {
     #[serde(default = "default_version")]
     pub version: u16,
     pub start: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<u32>,
     pub nodes: Vec<NodeConfig>,
 }
@@ -66,11 +67,12 @@ fn default_version() -> u16 {
 
 impl PipelineConfig {
     pub fn compile_with(&self, cards: &Cards) -> Result<Pipeline> {
-        cards.validate(self)?;
-        self.clone().compile(cards)
-    }
-
-    pub(crate) fn compile(self, cards: &Cards) -> Result<Pipeline> {
+        cards.validate_cards()?;
+        if self.max_steps == Some(0) {
+            return Err(Error::Internal(
+                "Pipeline max steps must be positive".into(),
+            ));
+        }
         if self.version != 1 {
             return Err(Error::Internal(format!(
                 "Unsupported pipeline config version: {}",
@@ -78,13 +80,22 @@ impl PipelineConfig {
             )));
         }
         let version = self.version;
-        let hash = config_hash(&self)?;
-        let nodes = self
-            .nodes
-            .into_iter()
-            .map(|node| node.compile(cards))
-            .collect::<Result<Vec<_>>>()?;
-        let mut pipeline = Pipeline::new(self.start, nodes);
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        let mut contracts = Vec::with_capacity(self.nodes.len());
+        for item in &self.nodes {
+            let code = item.code.as_deref().unwrap_or_default();
+            let card = cards.card(item.op, code).ok_or_else(|| {
+                Error::Internal(format!(
+                    "Pipeline capability is not registered: {:?}/{}",
+                    item.op, code
+                ))
+            })?;
+            validate_args(item, card, code)?;
+            nodes.push(item.compile(code, card));
+            contracts.push(card);
+        }
+        let hash = digest(&(self, contracts))?;
+        let mut pipeline = Pipeline::new(&self.start, nodes);
         if let Some(max_steps) = self.max_steps {
             pipeline = pipeline.max_steps(max_steps);
         }
@@ -93,7 +104,7 @@ impl PipelineConfig {
     }
 }
 
-fn config_hash(config: &PipelineConfig) -> Result<String> {
+pub(super) fn digest(config: &impl Serialize) -> Result<String> {
     let data = serde_json::to_vec(config)
         .map_err(|e| Error::Internal(format!("Serialize pipeline config failed: {e}")))?;
     Ok(Sha256::digest(data)
@@ -103,52 +114,46 @@ fn config_hash(config: &PipelineConfig) -> Result<String> {
 }
 
 impl NodeConfig {
-    fn compile(self, cards: &Cards) -> Result<Node> {
-        let code = self.code.unwrap_or_default();
-        let card = cards.card(self.op, &code).ok_or_else(|| {
-            Error::Internal(format!(
-                "Pipeline capability is not registered: {:?}/{}",
-                self.op, code
-            ))
-        })?;
+    fn compile(&self, code: &str, card: &Card) -> Node {
         let mut node = match self.op {
-            Op::Input => Node::input(self.id, card.fields.keys().cloned().collect()),
-            Op::Check => Node::check(self.id, &code),
-            Op::Issue => Node::issue(self.id, &code),
-            Op::Verify => Node::verify(self.id, &code),
-            Op::Effect => Node::effect(self.id, &code),
+            Op::Input => Node::input(&self.id, Vec::new()),
+            Op::Check => Node::check(&self.id, code),
+            Op::Issue => Node::issue(&self.id, code),
+            Op::Verify => Node::verify(&self.id, code),
+            Op::Effect => Node::effect(&self.id, code),
         };
-        node.args = self.args;
+        node.args = self.args.clone();
         node.join = self.join;
         node.limit = self.limit;
         node.once = self.once;
         node.timeout = self.timeout;
         node.retries = self.retries;
-        node.idempotency = self.idempotency;
+        node.idempotency = self.idempotency.clone();
         node.edges = self
             .edges
-            .into_iter()
+            .iter()
             .map(|edge| Edge {
-                route: edge.route,
-                to: edge.to,
+                route: edge.route.clone(),
+                to: edge.to.clone(),
             })
             .collect();
         node.input = card.fields.clone();
         node.output = card.output.clone();
-        Ok(node)
+        node
     }
 }
 
 /// 页面配置发布前使用的能力码表。未注册的 code 不允许发布。
 #[derive(Debug, Clone, Default)]
 pub struct Cards {
-    values: BTreeMap<Op, BTreeMap<String, Card>>,
+    pub(super) values: BTreeMap<Op, BTreeMap<String, Card>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Card {
     pub version: u16,
-    #[serde(default)]
+    /// Rust 侧保留 fields，编辑器从 operations 的 input 读取同一份字段声明。
+    #[serde(default, alias = "input")]
     pub fields: BTreeMap<String, Field>,
     pub args: BTreeMap<String, Arg>,
     #[serde(default)]
@@ -195,7 +200,7 @@ impl Cards {
         Self::default()
     }
 
-    pub fn add(mut self, op: Op, code: impl Into<String>) -> Self {
+    fn entry(&mut self, op: Op, code: impl Into<String>) -> &mut Card {
         self.values
             .entry(op)
             .or_default()
@@ -205,7 +210,11 @@ impl Cards {
                 fields: BTreeMap::new(),
                 args: BTreeMap::new(),
                 output: BTreeMap::new(),
-            });
+            })
+    }
+
+    pub fn add(mut self, op: Op, code: impl Into<String>) -> Self {
+        self.entry(op, code);
         self
     }
 
@@ -218,16 +227,7 @@ impl Cards {
         kind: impl Into<String>,
         secret: bool,
     ) -> Self {
-        self.values
-            .entry(op)
-            .or_default()
-            .entry(code.into())
-            .or_insert_with(|| Card {
-                version: 1,
-                fields: BTreeMap::new(),
-                args: BTreeMap::new(),
-                output: BTreeMap::new(),
-            })
+        self.entry(op, code)
             .fields
             .insert(name.into(), Field::new(kind, secret));
         self
@@ -242,16 +242,7 @@ impl Cards {
         kind: impl Into<String>,
         secret: bool,
     ) -> Self {
-        self.values
-            .entry(op)
-            .or_default()
-            .entry(code.into())
-            .or_insert_with(|| Card {
-                version: 1,
-                fields: BTreeMap::new(),
-                args: BTreeMap::new(),
-                output: BTreeMap::new(),
-            })
+        self.entry(op, code)
             .fields
             .insert(name.into(), Field::optional(kind, secret));
         self
@@ -266,32 +257,14 @@ impl Cards {
         kind: impl Into<String>,
         secret: bool,
     ) -> Self {
-        self.values
-            .entry(op)
-            .or_default()
-            .entry(code.into())
-            .or_insert_with(|| Card {
-                version: 1,
-                fields: BTreeMap::new(),
-                args: BTreeMap::new(),
-                output: BTreeMap::new(),
-            })
+        self.entry(op, code)
             .output
             .insert(name.into(), Field::new(kind, secret));
         self
     }
 
     pub fn args(mut self, op: Op, code: impl Into<String>, names: Vec<String>) -> Self {
-        self.values
-            .entry(op)
-            .or_default()
-            .entry(code.into())
-            .or_insert_with(|| Card {
-                version: 1,
-                fields: BTreeMap::new(),
-                args: BTreeMap::new(),
-                output: BTreeMap::new(),
-            })
+        self.entry(op, code)
             .args
             .extend(names.into_iter().map(|field| {
                 (
@@ -307,17 +280,7 @@ impl Cards {
     }
 
     pub fn version(mut self, op: Op, code: impl Into<String>, version: u16) -> Self {
-        self.values
-            .entry(op)
-            .or_default()
-            .entry(code.into())
-            .or_insert_with(|| Card {
-                version,
-                fields: BTreeMap::new(),
-                args: BTreeMap::new(),
-                output: BTreeMap::new(),
-            })
-            .version = version;
+        self.entry(op, code).version = version;
         self
     }
 
@@ -330,25 +293,14 @@ impl Cards {
         required: bool,
         secret: bool,
     ) -> Self {
-        self.values
-            .entry(op)
-            .or_default()
-            .entry(code.into())
-            .or_insert_with(|| Card {
-                version: 1,
-                fields: BTreeMap::new(),
-                args: BTreeMap::new(),
-                output: BTreeMap::new(),
-            })
-            .args
-            .insert(
-                name.into(),
-                Arg {
-                    kind: kind.into(),
-                    required,
-                    secret,
-                },
-            );
+        self.entry(op, code).args.insert(
+            name.into(),
+            Arg {
+                kind: kind.into(),
+                required,
+                secret,
+            },
+        );
         self
     }
 
@@ -362,166 +314,9 @@ impl Cards {
         self.values.get(&op).and_then(|cards| cards.get(code))
     }
 
-    pub fn schema(&self) -> Value {
-        let mut operations = serde_json::Map::new();
-        let mut variants = Vec::new();
-        for (op, cards) in &self.values {
-            let values = cards
-                .iter()
-                .map(|(code, card)| {
-                    let args = self.card_schema_value(card);
-                    let mut required = vec![
-                        Value::String("id".into()),
-                        Value::String("type".into()),
-                        Value::String("code".into()),
-                    ];
-                    if !card.args.is_empty() {
-                        required.push(Value::String("args".into()));
-                    }
-                    variants.push(json!({
-                        "type": "object",
-                        "properties": {
-                            "id": { "type": "string", "minLength": 1 },
-                            "type": { "const": op_name(*op) },
-                            "code": { "const": code },
-                            "args": args,
-                            "edges": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "route": { "type": ["string", "null"] },
-                                        "to": { "type": "string", "minLength": 1 }
-                                    },
-                                    "required": ["to"],
-                                    "additionalProperties": false
-                                }
-                            },
-                            "join": { "enum": ["all", "any"] },
-                            "limit": { "type": "integer", "minimum": 1 },
-                            "once": { "type": "boolean" },
-                            "timeout": { "type": "integer", "minimum": 1 },
-                            "retries": { "type": "integer", "minimum": 0 },
-                            "idempotency": { "type": "string", "minLength": 1 }
-                        },
-                        "required": required,
-                        "additionalProperties": false
-                    }));
-                    json!({
-                        "code": code,
-                        "version": card.version,
-                        "input": card.fields,
-                        "args": card.args,
-                        "output": card.output,
-                        "schema": self.card_schema_value(card)
-                    })
-                })
-                .collect::<Vec<_>>();
-            operations.insert(op_name(*op).into(), Value::Array(values));
-        }
-        json!({
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "version": 1,
-            "type": "object",
-            "properties": {
-                "version": { "type": "integer", "const": 1 },
-                "start": { "type": "string", "minLength": 1 },
-                "max_steps": { "type": "integer", "minimum": 1 },
-                "nodes": { "type": "array", "items": { "oneOf": variants } }
-            },
-            "required": ["start", "nodes"],
-            "additionalProperties": false,
-            "operations": operations
-        })
-    }
-
-    pub fn card_schema(&self, op: Op, code: &str) -> Option<Value> {
-        self.card(op, code).map(|card| self.card_schema_value(card))
-    }
-
-    fn card_schema_value(&self, card: &Card) -> Value {
-        let mut properties = serde_json::Map::new();
-        let mut required = Vec::new();
-        for (name, arg) in &card.args {
-            let mut schema = json_type(&arg.kind);
-            if arg.secret {
-                schema = json!({
-                    "type": "object",
-                    "properties": { "$secret": { "type": "string", "minLength": 1 } },
-                    "required": ["$secret"],
-                    "additionalProperties": false
-                });
-            }
-            properties.insert(name.clone(), schema);
-            if arg.required {
-                required.push(Value::String(name.clone()));
-            }
-        }
-        json!({
-            "type": "object",
-            "properties": properties,
-            "required": required,
-            "additionalProperties": false
-        })
-    }
-
+    /// 校验完整配置。需要执行时直接调用 compile_with，避免编译两次。
     pub fn validate(&self, config: &PipelineConfig) -> Result<()> {
-        if config.start.trim().is_empty() {
-            return Err(Error::Internal("Pipeline start node is empty".into()));
-        }
-        if config.max_steps == Some(0) {
-            return Err(Error::Internal(
-                "Pipeline max steps must be positive".into(),
-            ));
-        }
-        self.validate_cards()?;
-        let mut ids = BTreeMap::new();
-        for node in &config.nodes {
-            if node.id.trim().is_empty() {
-                return Err(Error::Internal("Pipeline node id is empty".into()));
-            }
-            if ids.insert(node.id.clone(), ()).is_some() {
-                return Err(Error::Internal(format!(
-                    "Pipeline node id is duplicated: {}",
-                    node.id
-                )));
-            }
-            if node.limit == Some(0) {
-                return Err(Error::Internal(format!(
-                    "Pipeline node limit must be positive: {}",
-                    node.id
-                )));
-            }
-            if node.timeout == Some(0) {
-                return Err(Error::Internal(format!(
-                    "Pipeline timeout must be positive: {}",
-                    node.id
-                )));
-            }
-            if (node.once || node.idempotency.is_some()) && node.op != Op::Effect {
-                return Err(Error::Internal(format!(
-                    "Pipeline once/idempotency requires an effect node: {}",
-                    node.id
-                )));
-            }
-            validate_edges(node)?;
-            let code = node.code.as_deref().unwrap_or("");
-            if code.trim().is_empty() {
-                return Err(Error::Internal(format!(
-                    "Pipeline capability code is empty: {}",
-                    node.id
-                )));
-            }
-            if !self.supports(node.op, code) {
-                return Err(Error::Internal(format!(
-                    "Pipeline capability is not registered: {:?}/{}",
-                    node.op, code
-                )));
-            }
-            let card = self.card(node.op, code).expect("supports checked above");
-            validate_args(node, card, code)?;
-        }
-        Ok(())
+        config.compile_with(self).map(|_| ())
     }
 
     fn validate_cards(&self) -> Result<()> {
@@ -534,7 +329,7 @@ impl Cards {
                     )));
                 }
                 for (name, arg) in &card.args {
-                    if name.trim().is_empty() || arg.kind.trim().is_empty() {
+                    if name.trim().is_empty() || !is_kind(&arg.kind) {
                         return Err(Error::Internal(format!(
                             "Invalid pipeline card argument: {:?}/{}",
                             op, code
@@ -564,6 +359,7 @@ impl Cards {
     ///
     /// 这里只做兼容性预检查，不执行任何认证节点；真正执行由 `Pipeline::run` 完成。
     pub fn run<R: Runner>(&self, pipeline: &Pipeline, runner: &R) -> Result<()> {
+        pipeline.validate()?;
         for node in pipeline.nodes() {
             if matches!(node.kind, super::Kind::Input) {
                 continue;
@@ -573,9 +369,10 @@ impl Cards {
             }
             if let Some(code) = node_code(&node.kind) {
                 let op = node_op(&node.kind);
-                if let Some(card) = self.card(op, code)
-                    && runner.version(node) != card.version
-                {
+                let card = self
+                    .card(op, code)
+                    .ok_or_else(|| Error::Unsupported(format!("{op:?}/{code}")))?;
+                if runner.version(node) != card.version {
                     return Err(Error::Internal(format!(
                         "Pipeline capability version mismatch: {:?}/{}",
                         op, code
@@ -585,55 +382,6 @@ impl Cards {
         }
         Ok(())
     }
-}
-
-fn op_name(op: Op) -> &'static str {
-    match op {
-        Op::Input => "input",
-        Op::Check => "check",
-        Op::Issue => "issue",
-        Op::Verify => "verify",
-        Op::Effect => "effect",
-    }
-}
-
-fn json_type(kind: &str) -> Value {
-    match kind {
-        "string" | "number" | "integer" | "boolean" | "object" | "array" | "null" => {
-            json!({ "type": kind })
-        }
-        "any" => json!({}),
-        _ => json!({ "type": "string" }),
-    }
-}
-
-fn validate_edges(node: &NodeConfig) -> Result<()> {
-    let mut routes = BTreeMap::new();
-    for edge in &node.edges {
-        if edge.to.trim().is_empty() {
-            return Err(Error::Internal(format!(
-                "Pipeline edge target is empty: {}",
-                node.id
-            )));
-        }
-        if edge
-            .route
-            .as_deref()
-            .is_some_and(|route| route.trim().is_empty())
-        {
-            return Err(Error::Internal(format!(
-                "Pipeline edge route is empty: {}",
-                node.id
-            )));
-        }
-        if routes.insert(edge.route.clone(), ()).is_some() {
-            return Err(Error::Internal(format!(
-                "Pipeline edge route is duplicated: {}",
-                node.id
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn validate_args(node: &NodeConfig, card: &Card, code: &str) -> Result<()> {
@@ -658,7 +406,7 @@ fn validate_args(node: &NodeConfig, card: &Card, code: &str) -> Result<()> {
             let valid = value
                 .get("$secret")
                 .and_then(Value::as_str)
-                .is_some_and(|key| !key.is_empty())
+                .is_some_and(|key| !key.trim().is_empty())
                 && value.as_object().is_some_and(|object| object.len() == 1);
             if !valid {
                 return Err(Error::Internal(format!(
@@ -682,27 +430,6 @@ fn validate_args(node: &NodeConfig, card: &Card, code: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn matches_kind(value: &Value, kind: &str) -> bool {
-    match kind {
-        "string" => value.is_string(),
-        "number" => value.is_number(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "boolean" => value.is_boolean(),
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "null" => value.is_null(),
-        "any" => true,
-        _ => false,
-    }
-}
-
-fn is_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "string" | "number" | "integer" | "boolean" | "object" | "array" | "null" | "any"
-    )
 }
 
 fn node_code(kind: &super::Kind) -> Option<&str> {

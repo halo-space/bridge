@@ -1,6 +1,7 @@
+use halo::bridge::captcha::{Answer, Kind};
 use halo::bridge::{
-    CaptchaType, CaptchaVerifyReq, Context, Decision, Device, Devices, Event, Factors, Limits,
-    Node, Notify, Passkeys, Pipeline, Progress, Rule, Secrets, Services, Users,
+    Context, Decision, Device, Devices, Event, Factors, Limits, Node, Notify, Passkeys, Pipeline,
+    Progress, Rule, Secrets, Services, Users,
 };
 use halo::bridge::{Error, Events, TotpBinding, User};
 use halo::bridge::{SmsConfig, SmsSender, SmtpConfig, SmtpSender};
@@ -314,9 +315,9 @@ async fn pipeline_runs_captcha_sms_and_audit_without_node_dispatch_in_app() {
             &mut run,
             Event::Input {
                 node: "captcha".into(),
-                data: serde_json::to_value(CaptchaVerifyReq {
+                data: serde_json::to_value(Answer {
                     id: captcha_id,
-                    captcha_type: CaptchaType::Slider,
+                    captcha_type: Kind::Slider,
                     text: None,
                     offset_x: Some(target),
                     angle: None,
@@ -607,4 +608,200 @@ async fn services_can_route_risk_checks() {
         Progress::Done
     );
     assert_eq!(run.context.data["risk"]["decision"], "Allow");
+}
+
+#[derive(Default)]
+struct Failures(std::sync::atomic::AtomicUsize);
+impl Limits for Failures {
+    async fn allow(&self, _: &str, _: u32, _: u64) -> halo::Result<bool> {
+        Ok(true)
+    }
+    async fn count(&self, _: &str, _: Rule) -> halo::Result<Decision> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Decision::Allow)
+    }
+}
+
+#[tokio::test]
+async fn storage_error_requires_new_input_without_counting_a_user_failure() {
+    let services = Services::new(
+        Mem::default(),
+        UserMem { user: user() },
+        BrokenFactors,
+        PasskeyMem,
+        EventMem::default(),
+        DeviceMem::default(),
+        Notify::new(
+            SmtpSender::new(SmtpConfig::default()),
+            SmsSender::new(SmsConfig::default()),
+        ),
+    )
+    .limits(Failures::default());
+    let p = Pipeline::new(
+        "v",
+        vec![
+            Node::verify("v", "totp")
+                .retries(1)
+                .args(serde_json::json!({"limit":2,"window":10})),
+        ],
+    );
+    let (mut r, _) = p.start(Context::default()).unwrap();
+    p.resume(
+        &mut r,
+        Event::Input {
+            node: "v".into(),
+            data: serde_json::json!({"account":"alice","code":"000000"}),
+            at: 1,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        p.run(&mut r, &services).await.unwrap(),
+        Progress::Retry { .. }
+    ));
+    assert_eq!(
+        services.limits.0.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(!r.submitted.contains("v"));
+    let mut restored = p.restore(&serde_json::to_vec(&r).unwrap(), 1).unwrap();
+    assert!(
+        matches!(p.run(&mut restored,&services).await.unwrap(),Progress::Need{node,..} if node=="v")
+    );
+}
+
+#[tokio::test]
+async fn totp_uses_server_time_and_records_only_invalid_codes() {
+    let secret = Totp::generate_secret();
+    let services = services(
+        Mem::default(),
+        user(),
+        FactorMem {
+            binding: TotpBinding {
+                secret: secret.clone(),
+                enabled: true,
+            },
+        },
+        EventMem::default(),
+    )
+    .limits(Failures::default());
+    let p = Pipeline::new(
+        "v",
+        vec![Node::verify("v", "totp").args(serde_json::json!({"limit":2,"window":10}))],
+    );
+    let (mut r, _) = p.start(Context::default()).unwrap();
+    let now = halo::pkg::time::now() as u64;
+    let old = (1..100)
+        .map(|i| i * 30)
+        .find(|ts| {
+            !Totp::verify_code(&secret, &Totp::generate_code(&secret, *ts).unwrap(), now).unwrap()
+        })
+        .unwrap();
+    let old_code = Totp::generate_code(&secret, old).unwrap();
+    p.resume(
+        &mut r,
+        Event::Input {
+            node: "v".into(),
+            data: serde_json::json!({"account":"alice","code":old_code,"timestamp":old}),
+            at: 1,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        p.run(&mut r, &services).await.unwrap(),
+        Progress::Deny { .. }
+    ));
+    assert_eq!(
+        services.limits.0.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let (mut r, _) = p.start(Context::default()).unwrap();
+    let code = Totp::generate_code(&secret, now).unwrap();
+    p.resume(
+        &mut r,
+        Event::Input {
+            node: "v".into(),
+            data: serde_json::json!({"account":"alice","code":code,"timestamp":old}),
+            at: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(p.run(&mut r, &services).await.unwrap(), Progress::Done);
+}
+#[test]
+fn captcha_issue_requires_an_explicit_kind() {
+    use halo::bridge::Runner;
+    let svc = services(
+        Mem::default(),
+        user(),
+        FactorMem {
+            binding: TotpBinding {
+                secret: Totp::generate_secret(),
+                enabled: true,
+            },
+        },
+        EventMem::default(),
+    );
+    assert!(!svc.supports(&Node::issue("x", "captcha")));
+    for kind in ["image", "slider", "rotate", "click"] {
+        assert!(svc.supports(&Node::issue("x", format!("captcha.{kind}"))));
+    }
+}
+
+#[tokio::test]
+async fn device_time_comes_from_the_server_and_nonce_is_single_use() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sad_rsa::pkcs8::{EncodePublicKey, LineEnding};
+    use sad_rsa::sha2::{Digest, Sha256};
+    use sad_rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
+
+    let secrets = Mem::default();
+    let services = services(
+        secrets.clone(),
+        user(),
+        FactorMem {
+            binding: TotpBinding {
+                secret: Totp::generate_secret(),
+                enabled: true,
+            },
+        },
+        EventMem::default(),
+    );
+    let key = RsaPrivateKey::new(&mut rand::rng(), 2048).unwrap();
+    let public = RsaPublicKey::from(&key)
+        .to_public_key_pem(LineEnding::LF)
+        .unwrap();
+    let device = Device::new("laptop", "alice", "test", public, 1);
+    let nonce = device.issue_nonce(&secrets, 300).await.unwrap();
+    services.devices.save(device).await.unwrap();
+    let pipeline = Pipeline::new("v", vec![Node::verify("v", "device")]);
+    let now = halo::pkg::time::now();
+    // 过期签名即使自报了匹配的当前时间和更长窗口也必须被拒绝。
+    // 随后的有效签名应成功一次，重复使用同一个 nonce 必须失败。
+    for (at, accepted) in [(now - 3600, false), (now, true), (now, false)] {
+        let digest = Sha256::digest(format!("laptop:{nonce}:{at}").as_bytes());
+        let signature = key.sign(Pkcs1v15Sign::new::<Sha256>(), &digest).unwrap();
+        let (mut run, _) = pipeline.start(Context::default()).unwrap();
+        pipeline
+            .resume(
+                &mut run,
+                Event::Input {
+                    node: "v".into(),
+                    at,
+                    data: serde_json::json!({
+                        "device_id":"laptop", "nonce":nonce, "at":at,
+                        "now":at, "window":7200, "signature":URL_SAFE_NO_PAD.encode(signature)
+                    }),
+                },
+            )
+            .unwrap();
+        let result = pipeline.run(&mut run, &services).await.unwrap();
+        if accepted {
+            assert_eq!(result, Progress::Done);
+            assert_eq!(run.context.identity.unwrap().subject, "alice");
+        } else {
+            assert!(matches!(result, Progress::Deny { .. }));
+            assert!(run.context.identity.is_none());
+        }
+    }
 }

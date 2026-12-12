@@ -1,6 +1,43 @@
 //! # bridge
 //!
-//! Halo Core Identity Provider, Multi-factor Authentication & OIDC Protocol Engine.
+//! 组合登录方式、验证码和身份协议。调用方提供存储、业务账号和登录后的处理逻辑。
+//!
+//! ## 声明输入字段并生成验证码
+//!
+//! ```
+//! use halo::bridge::{Cards, Op, validator::issuer::Code};
+//!
+//! // 启动时声明固定的输入字段，最后一个参数表示验证码需要保密。
+//! let cards = Cards::new().field(Op::Input, "sms", "code", "string", true);
+//! let card = cards.card(Op::Input, "sms").unwrap();
+//! assert!(card.fields["code"].secret);
+//!
+//! // 页面读取 input 来生成表单，无需把字段写回节点配置。
+//! let schema = cards.schema();
+//! assert_eq!(schema["operations"]["input"][0]["input"]["code"]["secret"], true);
+//!
+//! // 只生成数字。需要保存有效期时，另用 Code::issue 和调用方的 Secrets。
+//! let code = Code::code(6);
+//! assert_eq!(code.len(), 6);
+//! assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
+//! ```
+//!
+//! ## 签发并检查邮件登录链接
+//!
+//! ```
+//! use halo::bridge::{magic, validator::{issuer, verifier}};
+//!
+//! // 示例在同一进程使用随机密钥。跨进程时由应用加载相同的签名密钥。
+//! let config = magic::Config::default();
+//! let (token, _) = issuer::Magic::issue(config.clone(), "alice@example.com", None, "login")?;
+//!
+//! // 此处检查签名和过期时间。要求单次登录时使用 create 和 take 配合存储。
+//! let payload: magic::Payload = verifier::Magic::verify(config, &token)?;
+//! assert_eq!(payload.email, "alice@example.com");
+//! # Ok::<(), halo::Error>(())
+//! ```
+//!
+//! ## 模块
 //!
 //! - `factor`: 登录因子（基础凭证、社交登录、企业身份源和 Passkey）
 //! - `pkg`: 可复用安全算法（密码、RSA、TOTP、恢复码）
@@ -24,77 +61,13 @@ pub mod token;
 pub mod types;
 pub mod validator;
 
-pub use audit::{AuditEvent, AuditEventType, AuditOutcome};
-pub use error::{Error, Result};
-pub use factor::basic::magic::{MagicLinkConfig, MagicLinkPayload};
-#[cfg(feature = "enterprise")]
-pub use factor::enterprise::{Device, DeviceProof};
-pub use factor::oidc::{Nonce, Pkce, State};
-#[cfg(feature = "full")]
-pub use pipeline::Services;
-pub use pipeline::{
-    Arg, Card, Cards, Claim, Context, Edge, EdgeConfig, Effect, Effects, Event, Fallback, Field,
-    Join, Kind, Node, NodeConfig, Op, Output, Pipeline, PipelineConfig, Progress, Resolve, Run,
-    Runner, Secret, Sensitive, secret,
-};
-pub use pkg::password::{Algorithm, Argon2id, Bcrypt, Codec, Codecs, Password, Pbkdf2, Sm3};
-pub use pkg::recovery::RecoveryCode;
-pub use pkg::rsa::Rsa;
-pub use pkg::totp::Totp;
-pub use risk::{RiskAssessment, RiskConfig, RiskDecision, RiskEngine, UserHistory};
-pub use rules::{Reauth, Rules};
-pub use store::Devices;
-pub use store::{Clients, Decision, Events, Factors, Limits, Noop, Passkeys, Rule, Secrets, Users};
-pub use types::{AuthCode, AuthResult, Identity, Level, Method, OAuthClient, TotpBinding, User};
-pub use validator::issuer::Scene;
-#[cfg(feature = "passkey")]
-pub use validator::issuer::Start;
-#[cfg(feature = "sms")]
-pub use validator::sender::sms::{BoxFuture, Sender, SmsConfig, SmsSender};
-#[cfg(all(feature = "mail", feature = "sms"))]
-pub use validator::sender::{Notify, NotifyChannel};
-#[cfg(feature = "mail")]
-pub use validator::sender::{SmtpConfig, SmtpSender};
-#[cfg(feature = "passkey")]
-pub use validator::verifier::Auth;
-pub use validator::verifier::Passcode;
-pub use validator::verifier::captcha::{CaptchaChallenge, CaptchaType, CaptchaVerifyReq};
+mod exports;
+pub use exports::*;
 
-/// 对外统一命名空间：`halo::bridge::*`。
+/// 调用方可从 halo::bridge 导入模块和公共类型。
 pub mod bridge {
-    pub use crate::audit;
-    pub use crate::error;
-    pub use crate::factor;
-    pub use crate::pipeline;
-    pub use crate::pkg;
-    pub use crate::risk;
-    pub use crate::rules;
-    pub use crate::store;
-    pub use crate::token;
-    pub use crate::types;
-    pub use crate::validator;
-
-    #[cfg(feature = "full")]
-    pub use crate::Services;
+    pub use crate::exports::*;
     pub use crate::{
-        Algorithm, Arg, Argon2id, AuditEvent, AuditEventType, AuditOutcome, Bcrypt,
-        CaptchaChallenge, CaptchaType, CaptchaVerifyReq, Card, Cards, Claim, Clients, Codec,
-        Codecs, Context, Decision, Devices, Edge, EdgeConfig, Effect, Effects, Error, Event,
-        Events, Factors, Fallback, Field, Identity, Join, Kind, Limits, Method, Node, NodeConfig,
-        Nonce, Noop, OAuthClient, Op, Output, Passcode, Passkeys, Password, Pbkdf2, Pipeline,
-        PipelineConfig, Progress, Reauth, RecoveryCode, Resolve, Result, RiskAssessment,
-        RiskConfig, RiskDecision, RiskEngine, Rule, Run, Runner, Scene, Secret, Secrets, Sensitive,
-        Sm3, Totp, Users, secret,
+        audit, error, factor, pipeline, pkg, risk, rules, store, token, types, validator,
     };
-    #[cfg(feature = "passkey")]
-    pub use crate::{Auth, Start};
-    pub use crate::{AuthCode, AuthResult, Level, Rules, TotpBinding, User};
-    #[cfg(feature = "sms")]
-    pub use crate::{BoxFuture, Sender, SmsConfig, SmsSender};
-    #[cfg(feature = "enterprise")]
-    pub use crate::{Device, DeviceProof};
-    #[cfg(all(feature = "mail", feature = "sms"))]
-    pub use crate::{Notify, NotifyChannel};
-    #[cfg(feature = "mail")]
-    pub use crate::{SmtpConfig, SmtpSender};
 }

@@ -1,11 +1,11 @@
-use super::SocialProfile;
+use super::Profile;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct GoogleConfig {
+pub struct Config {
     pub client_id: String,
     #[serde(default, skip_serializing)]
     pub client_secret: String,
@@ -13,7 +13,7 @@ pub struct GoogleConfig {
 }
 
 pub struct Google {
-    config: GoogleConfig,
+    config: Config,
     auth: String,
     authorize: String,
     userinfo: String,
@@ -21,7 +21,7 @@ pub struct Google {
 }
 
 impl Google {
-    pub fn new(config: GoogleConfig) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
             config,
             auth: "https://oauth2.googleapis.com".into(),
@@ -71,8 +71,8 @@ impl Google {
         Ok(u.to_string())
     }
 
-    /// 从 Google userinfo 响应解析为标准化 SocialProfile
-    pub fn parse(user_json: &serde_json::Value) -> Result<SocialProfile> {
+    /// 从 Google userinfo 响应解析为标准化 Profile
+    pub fn parse(user_json: &serde_json::Value) -> Result<Profile> {
         let sub = user_json["sub"]
             .as_str()
             .ok_or_else(|| Error::OAuthError("Missing Google sub identifier".into()))?
@@ -82,7 +82,7 @@ impl Google {
         let email = user_json["email"].as_str().map(|s| s.to_string());
         let avatar = user_json["picture"].as_str().map(|s| s.to_string());
 
-        Ok(SocialProfile {
+        Ok(Profile {
             provider: "google".into(),
             openid: sub,
             unionid: None,
@@ -100,7 +100,7 @@ impl Google {
         &self,
         code: &str,
         redirect_uri: &str,
-    ) -> Result<SocialProfile> {
+    ) -> Result<Profile> {
         let http = crate::pkg::http::client(self.timeout)?;
         let token_resp = http
             .post(format!("{}/token", self.auth.trim_end_matches('/')))

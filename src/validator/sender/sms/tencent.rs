@@ -104,11 +104,9 @@ impl Tencent {
         if let Some(region) = &self.config.region {
             request = request.header("X-TC-Region", region);
         }
-        let response = request
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| Error::SmsFailed(format!("Tencent SMS request failed: {e}")))?;
+        let response = request.body(body).send().await.map_err(|e| {
+            Error::SmsFailed(format!("Tencent SMS request failed: {}", e.without_url()))
+        })?;
         let status = response.status();
         let bytes = crate::pkg::http::body(response, "Tencent SMS")
             .await
@@ -158,7 +156,7 @@ impl Tencent {
     }
 }
 impl Sender for Tencent {
-    fn send<'a>(&'a self, phone: &'a str, code: &'a str, _ttl_secs: u64) -> BoxFuture<'a> {
+    fn send<'a>(&'a self, phone: &'a str, code: &'a str, _ttl: u64) -> BoxFuture<'a> {
         Box::pin(async move {
             let mut last = None;
             for attempt in 0..=self.config.retries {

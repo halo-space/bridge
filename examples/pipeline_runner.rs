@@ -1,48 +1,58 @@
-use halo::bridge::{Context, Node, Output, Pipeline, Progress, Runner};
-use serde_json::Value;
+//! 逐步执行示例。调用方收集输入，Runner 校验，Pipeline 决定下一步。
+use halo::bridge::{Context, Event, Identity, Node, Output, Pipeline, Progress, Result, Runner};
+use serde_json::json;
 
 struct Demo;
 
 impl Runner for Demo {
-    async fn run(&self, node: &Node, _context: &Context) -> halo::bridge::Result<Output> {
-        let data = match node.id.as_str() {
-            "phone" => serde_json::json!({"phone": "13800138000"}),
-            "captcha" => serde_json::json!({"passed": true}),
-            "sms_issue" => serde_json::json!({"id": "sms-1"}),
-            "code" => serde_json::json!({"code": "123456"}),
-            "sms" => serde_json::json!({"verified": true}),
-            _ => Value::Null,
-        };
+    async fn run(&self, node: &Node, context: &Context) -> Result<Output> {
+        // 仅供演示。实际项目应从自己的存储读取并核对凭证。
+        let input = &context.data[&node.id];
+        if input["account"] != "alice" || input["password"] != "demo" {
+            return Ok(Output::Fail {
+                reason: "账号或密码错误".into(),
+                retry: false,
+            });
+        }
         Ok(Output::Pass {
             routes: Vec::new(),
-            data,
-            identity: None,
+            data: json!({"verified":true}),
+            identity: Some(Identity::new("demo", "alice")),
             at: 1,
         })
     }
 }
 
 #[tokio::main]
-async fn main() -> halo::bridge::Result<()> {
+async fn main() -> Result<()> {
     let pipeline = Pipeline::new(
-        "phone",
+        "login",
         vec![
-            Node::input("phone", vec!["phone".into()]).edge(None::<String>, "captcha"),
-            Node::verify("captcha", "slider").edge(None::<String>, "sms_issue"),
-            Node::issue("sms_issue", "sms").edge(None::<String>, "code"),
-            Node::input("code", vec!["code".into()]).edge(None::<String>, "sms"),
-            Node::verify("sms", "sms"),
+            Node::input("login", vec!["account".into(), "password".into()])
+                .edge(None::<String>, "verify"),
+            Node::verify("verify", "password"),
         ],
     );
-    let runner = Demo;
-    let (mut run, mut progress) = pipeline.start(Context::default())?;
-    loop {
-        match progress {
-            Progress::Need { .. } => progress = pipeline.execute(&mut run, &runner).await?,
-            Progress::Done => break,
-            Progress::Retry { .. } | Progress::Deny { .. } => break,
+    for password in ["demo", "wrong"] {
+        let (mut run, _) = pipeline.start(Context::default())?;
+        // 用户只提交输入，不能直接提交认证成功事件。
+        pipeline.resume(
+            &mut run,
+            Event::Input {
+                node: "login".into(),
+                data: json!({"account":"alice","password":password}),
+                at: 1,
+            },
+        )?;
+        let result = pipeline.execute(&mut run, &Demo).await?;
+        if password == "demo" {
+            assert_eq!(result, Progress::Done);
+            assert!(run.context.identity.is_some());
+        } else {
+            assert!(matches!(result, Progress::Deny { .. }));
+            assert!(run.context.identity.is_none());
         }
     }
-    println!("runner result: {progress:?}");
+    println!("已验证成功与拒绝两条路径");
     Ok(())
 }

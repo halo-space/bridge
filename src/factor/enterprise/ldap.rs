@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct LdapConfig {
+pub struct Config {
     pub server_url: String,
     pub base_dn: String,
     pub bind_dn: String,
@@ -27,11 +27,7 @@ impl LdapAuth {
         Identity::new("ldap", username)
     }
 
-    pub async fn authenticate(
-        config: &LdapConfig,
-        username: &str,
-        password: &str,
-    ) -> Result<Identity> {
+    pub async fn authenticate(config: &Config, username: &str, password: &str) -> Result<Identity> {
         if username.trim().is_empty() || password.is_empty() {
             return Err(Error::InvalidCredentials);
         }

@@ -1,11 +1,11 @@
-use super::types::{CaptchaType, CaptchaVerifyReq};
-use super::{Click, Image, Rotate, Slider, TargetPoint};
+use super::{Click, Image, Rotate, Slider};
 use crate::error::{Error, Result};
 use crate::store::Secrets;
+use crate::validator::captcha::{Answer, Kind, TargetPoint};
 
 pub struct Captcha {
     max_attempts: u32,
-    passed_ttl_seconds: u64,
+    passed_ttl: u64,
 }
 
 impl Default for Captcha {
@@ -18,19 +18,19 @@ impl Captcha {
     pub fn new(max_attempts: u32) -> Self {
         Self {
             max_attempts: max_attempts.max(1),
-            passed_ttl_seconds: 300,
+            passed_ttl: 300,
         }
     }
 
     pub fn ttl(mut self, ttl: u64) -> Self {
-        self.passed_ttl_seconds = ttl.max(1);
+        self.passed_ttl = ttl.max(1);
         self
     }
 
     /// 校验挑战并记录失败次数。
     ///
     /// `Secrets::incr` 必须由调用方以原子方式实现，bridge 不使用非原子的读写回退。
-    pub async fn verify<K: Secrets>(&self, kv: &K, req: &CaptchaVerifyReq) -> Result<()> {
+    pub async fn verify<K: Secrets>(&self, kv: &K, req: &Answer) -> Result<()> {
         let key = format!("cap:{}", req.id);
         let attempts_key = format!("cap:attempts:{}", req.id);
         let type_key = format!("cap:type:{}", req.id);
@@ -38,7 +38,7 @@ impl Captcha {
         let stored_type = kv
             .get(&type_key)
             .await?
-            .and_then(|value| serde_json::from_str::<CaptchaType>(&value).ok())
+            .and_then(|value| serde_json::from_str::<Kind>(&value).ok())
             .ok_or(Error::CaptchaExpired)?;
         if stored_type != req.captcha_type {
             return Err(Error::CaptchaFailed("Captcha type mismatch".into()));
@@ -49,20 +49,20 @@ impl Captcha {
         }
 
         let passed = match req.captcha_type {
-            CaptchaType::Image => Image::verify(&answer, req.text.as_deref().unwrap_or("")),
-            CaptchaType::Slider => {
+            Kind::Image => Image::verify(&answer, req.text.as_deref().unwrap_or("")),
+            Kind::Slider => {
                 let target: u32 = answer
                     .parse()
                     .map_err(|_| Error::Internal("Corrupted slider challenge answer".into()))?;
                 Slider::verify(target, req.offset_x.unwrap_or(0))
             }
-            CaptchaType::Rotate => {
+            Kind::Rotate => {
                 let target: u32 = answer
                     .parse()
                     .map_err(|_| Error::Internal("Corrupted rotate challenge answer".into()))?;
                 Rotate::verify(target, req.angle.unwrap_or(0))
             }
-            CaptchaType::Click => {
+            Kind::Click => {
                 let targets: Vec<TargetPoint> = serde_json::from_str(&answer)
                     .map_err(|_| Error::Internal("Corrupted click challenge answer".into()))?;
                 Click::verify(&targets, req.points.as_deref().unwrap_or(&[]))
@@ -80,12 +80,8 @@ impl Captcha {
         }
         kv.del(&attempts_key).await?;
         kv.del(&type_key).await?;
-        kv.set(
-            &format!("cap:passed:{}", req.id),
-            "1",
-            self.passed_ttl_seconds,
-        )
-        .await?;
+        kv.set(&format!("cap:passed:{}", req.id), "1", self.passed_ttl)
+            .await?;
 
         Ok(())
     }

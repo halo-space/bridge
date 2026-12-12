@@ -1,12 +1,13 @@
 [package]
 name = "halo-bridge"
-version = "0.4.16"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Halo Core Identity Provider, Multi-factor Authentication & OIDC Protocol Engine"
 license = "Apache-2.0"
 repository = "https://github.com/halo-space/bridge"
 readme = "README.md"
+exclude = ["/tests/fixtures/saml_key.pem", "/tests/fixtures/saml_cert.pem"]
 keywords = ["identity", "authentication", "oidc", "webauthn", "mfa"]
 categories = ["authentication", "web-programming"]
 
@@ -24,8 +25,8 @@ passkey = ["dep:webauthn-rs"]
 oidc = ["dep:reqwest"]
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0"
 jiff = { version = "1.0.2", features = ["std"] }
 uuid = { version = "1.10", features = ["v4", "serde"] }
@@ -41,11 +42,11 @@ hmac = "0.12"
 sha1 = "0.10"
 qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 sad-rsa = { version = "0.10.6", features = ["sha2", "getrandom"] }
-lettre = { version = "0.11.24", optional = true, default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
+lettre = { version = "0.11.26", optional = true, default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 reqwest = { version = "0.13.5", optional = true, default-features = false, features = ["json", "form", "rustls"] }
 ldap3 = { version = "0.12.1", optional = true, default-features = false, features = ["tls-rustls-ring"] }
 saml = { package = "saml-rs", version = "0.8", optional = true, default-features = false, features = ["crypto-aws-lc"] }
-webauthn-rs = { version = "0.6.2", optional = true, default-features = false, features = ["danger-allow-state-serialisation"] }
+webauthn-rs = { version = "0.6.3", optional = true, default-features = false, features = ["danger-allow-state-serialisation"] }
 bcrypt = "0.17"
 pbkdf2 = { version = "0.12", features = ["simple"] }
 sm3 = "0.4"
@@ -62,9 +63,10 @@ harness = false
 [[bench]]
 name = "security"
 harness = false
+required-features = ["social", "sms"]
 
 [[test]]
-name = "idp_tests"
+name = "bridge"
 required-features = ["full"]
 
 [[test]]

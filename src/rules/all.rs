@@ -5,7 +5,7 @@ use super::{Reauth, lockout, password};
 pub struct Rules {
     pub password: password::Policy,
     pub lockout: lockout::Policy,
-    pub reauth_secs: i64,
+    pub reauth: i64,
 }
 
 impl Default for Rules {
@@ -13,13 +13,13 @@ impl Default for Rules {
         Self {
             password: password::Policy::default(),
             lockout: lockout::Policy::default(),
-            reauth_secs: 900,
+            reauth: 900,
         }
     }
 }
 
 impl Rules {
     pub fn reauth(&self, at: i64) -> bool {
-        Reauth::valid(at, self.reauth_secs)
+        Reauth::valid(at, self.reauth)
     }
 }

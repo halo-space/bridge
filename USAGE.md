@@ -9,7 +9,7 @@
 ```toml
 [dependencies]
 # 包名是 halo-bridge，Rust 代码中的库名是 halo。
-halo = { package = "halo-bridge", version = "0.4" }
+halo = { package = "halo-bridge", version = "0.5" }
 ```
 
 业务代码通常从统一入口导入 bridge 的公共类型：
@@ -24,12 +24,29 @@ use halo::bridge::*;
 ```toml
 [dependencies]
 # 关闭默认 full feature，只编译核心能力。
-halo = { package = "halo-bridge", version = "0.4", default-features = false }
+halo = { package = "halo-bridge", version = "0.5", default-features = false }
 ```
 
 可选 feature 是 `mail`、`sms`、`social`、`enterprise`、`passkey` 和 `oidc`，`full` 会一次启用全部能力。`oidc` 只增加外部 OIDC Provider 的 HTTP 交换和 Discovery/JWKS 读取；服务端授权码、TokenResponse 和 PKCE 核心不依赖这个 feature。
 
 关闭默认 feature 后，未启用的模块不会参与编译；例如没有 `sms` feature 时，短信 sender 类型不可用。
+
+### 升级到 0.5.0
+
+从 0.4.16 升级时，请先把依赖版本改为 `0.5`，再按下表更新导入路径和调用代码。旧名称没有兼容别名。
+
+| 用途 | 当前接口 |
+| --- | --- |
+| 社交登录 | 从 `halo::bridge::factor::social` 导入 `Github`、`Google`、`Wechat`、`Feishu`。配置分别使用 `github::Config`、`google::Config`、`wechat::Config`、`feishu::Config`。返回的 `social::Profile` 可转成 `Identity` |
+| 企业身份源 | 从 `halo::bridge::factor::enterprise` 导入 `Wecom`、`Dingtalk` 和对应模块。配置使用 `wecom::Config`、`dingtalk::Config`、`ldap::Config`、`saml::Config` |
+| 验证码和邮件链接 | 从 `halo::bridge` 导入 `captcha`、`magic`。使用 `captcha::Kind`、`captcha::Puzzle`、`captcha::Answer`、`magic::Config` 和 `magic::Payload` |
+| Token | 传入 `User` 时使用 `Token::issue` 或 `Token::issue_with_claims`。传入 `Identity` 时使用 `Token::issue_identity` |
+| 时间设置 | `magic::Config.ttl`、`Rules.reauth`、`rules::lockout::Policy.lockout` 和节点 `timeout` 的单位都是秒 |
+| 汇聚 | Rust 代码使用 `Join::All`、`Join::Any`，序列化后的 JSON 使用 `"all"`、`"any"` |
+
+`Card.fields` 仍表示该能力声明的字段。`validator::issuer::Code::code(6)` 仍只生成六位数字。需要把验证码写入短期存储时调用 `Code::issue`。
+
+升级时，先按新格式编译配置，再用 `cards.run(&pipeline, &runner)` 检查能力和版本。已经保存的 `Run` 只能由匹配的 Pipeline 恢复。滚动升级时可以让旧实例完成已开始的登录，或者让用户重新开始。不要修改已保存的校验值来绕过版本检查。
 
 ## 2. 先明确边界
 
@@ -157,7 +174,8 @@ let cards = Cards::new()
     .field(Op::Input, "account", "password", "string", true)
     // Verify 表示“校验已经提交的材料”。
     // 这里允许页面配置账号密码校验。
-    .add(Op::Verify, "password")
+    .field(Op::Verify, "password", "account", "string", false)
+    .field(Op::Verify, "password", "password", "string", true)
     // 允许页面配置 TOTP 校验节点。
     .add(Op::Verify, "totp")
     // 允许页面配置短信验证码校验节点。
@@ -187,7 +205,12 @@ let cards = cards
 let schema = cards.schema();
 ```
 
-`field` 和 `optional` 定义的是能力固定的输入契约。它们会出现在 `Cards::schema()` 的能力说明中，页面选择能力后直接读取这些字段。Pipeline 节点只保存 `type`、`code` 和 `args`，不再保存 `fields`。
+`field` 和 `optional` 定义能力支持的固定输入。以一个密码节点为例，字段信息依次经过以下步骤。
+
+1. 在应用启动时注册 `Card.fields`，写明账号和密码各自的类型、是否必填、是否保密。
+2. 编辑器读取 `Cards::schema()` 中的 `operations.verify[].input` 生成表单。这个 `input` 来自 `Card.fields`，读取为 `Card` 时仍使用 `fields`。
+3. 保存流程时，节点只引用能力码和参数，并保留节点 ID、边等编排信息。节点 JSON 含有 `fields` 或 `input` 会被拒绝。
+4. 编译时把能力字段写入 `Node.input`。需要补充输入时，`Progress::Need.fields` 会列出字段名。页面根据能力定义判断哪些字段必填，用户提交的数据必须符合该节点的声明。
 
 这段代码只注册“允许配置的能力”，不会生成下面这些登录流程：
 
@@ -225,7 +248,7 @@ let schema = cards.schema();
   secret ：是否属于敏感输出字段
 ```
 
-例如，下面的配置会被 `Cards` 接受。`input` 节点的能力码和字段必须与注册表完全一致：
+下面是短信签发节点的配置片段。`scene` 是注册表允许的字符串参数。
 
 ```json
 {
@@ -310,7 +333,7 @@ cards.run(&pipeline, &runner)?;
 
 `serde_json::from_str` 只负责把 JSON 读成 Rust 配置；`compile_with` 才会检查能力码、参数、节点 ID、边和回边；`cards.run` 再检查实际 Runner 是否支持这些能力。三个步骤都成功后，配置才适合发布。
 
-配置发布后会生成版本和 hash。恢复旧 Run 时必须使用相同配置；新发布的配置不会接管已经开始的认证流程。
+直接调用 `cards.validate(&config)` 和执行 `config.compile_with(&cards)` 使用同一套校验。需要运行流程时，直接编译一次即可。图、步数上限或引用的能力定义发生改变后，旧 `Run` 无法在新流程里继续。只修改未使用的能力不会影响恢复。
 
 ### 第四步：创建默认 Services 或自定义 Runner
 
@@ -330,39 +353,21 @@ let services = Services::new(
 
 参数按顺序对应：临时材料、用户、TOTP、Passkey、审计事件、Device 和通知服务。`Services` 不创建这些依赖，只保存调用方传入的实现。
 
-`Services` 会在 Runner 边界把预期的认证拒绝转换成 `Output::Fail`。密码错误、验证码错误和 Passkey 校验失败会由 Pipeline 统一变成 `Progress::Retry` 或 `Progress::Deny`。存储故障、网络故障、配置错误和未注册能力仍返回 `Error`，调用方可以据此记录故障或触发基础设施重试。
+`Services` 会把密码、验证码、设备签名和 Passkey 的认证拒绝转换成 `Output::Fail`。Pipeline 根据重试次数和汇聚规则返回 `Retry`、`Deny`，或继续执行备用分支。直接调用基础因子时仍返回原有的 `Result`。
+
+存储故障和暂时性网络故障在 `Services` 层保留为错误，进入 Pipeline 后按节点的重试次数处理。配置错误和未注册能力直接返回错误。调用方可以据此区分认证拒绝和接入问题。
 
 如果某一步必须使用公司自己的账号系统、风控系统或验证码服务，就实现 `Runner`：
 
 ```rust
-struct CompanyRunner;
+// 第 6 节给出 CompanyPassword 的实现。它只处理自己声明支持的密码节点。
+let runner = Fallback::new(CompanyPassword, services);
 
-impl Runner for CompanyRunner {
-    async fn run(&self, node: &Node, context: &Context) -> halo::Result<Output> {
-        // 读取 node.args 和当前节点输入，调用调用方自己的服务。
-        let input = context.data.get(&node.id).cloned().unwrap_or_default();
-        Ok(Output::Pass {
-            routes: Vec::new(),
-            data: input,
-            identity: Some(Identity::new("company", "employee-42")),
-            at: halo::pkg::time::now(),
-        })
-    }
-}
+// 发布配置前，确认组合后的 Runner 支持每个实际使用的能力和版本。
+cards.run(&pipeline, &runner)?;
 ```
 
-这个 Runner 做了三件事：读取当前节点输入、调用调用方自己的账号系统、返回一个统一的 `Identity`。它没有把用户写入 bridge，也没有创建 Session。
-
-保留默认能力，同时覆盖一部分节点：
-
-```rust
-// CompanyRunner 优先处理它支持的节点，Services 处理其余内置节点。
-let runner = Fallback::new(CompanyRunner, services);
-```
-
-这里的第一个参数优先处理节点；只有它返回 `Unsupported`，才由第二个参数处理。账号密码可以交给公司 Runner，短信、TOTP 和审计仍然交给默认 Services。
-
-`Fallback` 会先调用自己的 Runner；只有返回 `Error::Unsupported` 时才交给后面的 Runner。
+`Fallback` 根据 `supports` 选择执行器。首选执行器声明支持但返回 `Error::Unsupported` 时，备用执行器必须支持该节点且能力版本一致才会接手。认证拒绝、存储故障和网络错误都不会触发切换。
 
 ### 第五步：启动认证运行
 
@@ -424,7 +429,7 @@ let progress = pipeline.run(&mut run, &runner).await?;
 
 调用方只提交 `Event::Input`。`Event::Pass` 和 `Event::Fail` 是 Runner 返回给 Pipeline 的内部结果，不能用来手工把密码、TOTP、Passkey 或其他校验节点标记为通过。需要输入的 `Verify` 节点也使用 `Event::Input` 提交原始数据，提交后再调用 `run` 由 Runner 完成检查。
 
-签发节点返回的临时材料会放在当前节点的 `run.context.data` 中。例如 Passkey 的 `options` 和 `state`、验证码的 `challenge` 都要先交给浏览器或用户，再提交后续输入。它们仍属于短期认证材料，Run 在材料未被消费前不能序列化保存；调用方应在自己的短期存储中设置 TTL。
+签发节点的结果会放在 `run.context.data` 中。只把 Passkey 的 `options` 或验证码图片等展示数据交给浏览器。Passkey 的 `state` 留在服务端，由应用设置过期时间并在校验时取回。含有这些敏感值的 `Run` 不能直接序列化。
 
 只有 Pipeline 返回 `Done`，调用方才应该认为认证流程完成。`Retry`、`Deny` 和 `Need` 都不能签发最终登录结果。
 
@@ -516,7 +521,9 @@ let pipeline = Pipeline::new(
 
 这三个节点分别表示：第一个节点收集账号和密码；第二个节点使用 `password` 能力校验；第三个节点写入审计。`.edge(None, "password")` 表示成功后沿默认边进入 `password` 节点。
 
-默认 `Services` 会从调用方的 `Users` Store 查询账号并校验密码。账号表、密码哈希和密码算法由调用方保存；自定义密码算法可以实现自己的 Runner 或注入 `Codecs`。如果没有 `Users` Store，或者使用自己的账号系统，就用自定义 Runner 替换这个 `verify(password)` 节点。
+默认 `Services` 通过调用方实现的 `Users` 查询账号，使用内置算法校验密码。账号、密码哈希和算法标识由调用方保存。
+
+使用自定义算法时，在自己的 Runner 中调用 `factor::basic::password::Account::authenticate_with`，并传入注册好算法的 `&Codecs`。邮箱和手机号登录分别调用同一模块的 `Email::authenticate_with` 和 `Phone::authenticate_with`。默认 `Services` 没有直接注入 `Codecs` 的入口。如果已有独立账号系统，也可以在自定义 Runner 中直接调用自己的密码校验接口。
 
 内置密码算法中，Argon2id 和 Bcrypt 适合新密码；PBKDF2 和 SM3 使用带盐的固定格式，校验会拒绝超出允许范围的迭代次数，并使用常量时间比较。SM3 这里是 PBKDF2-HMAC-SM3，不是一次普通 SM3 摘要。调用方如果有国密或其他 KDF 要求，实现 `Codec` 后注册到 `Codecs`，不要把原始密码或私钥写入 Pipeline 配置。
 
@@ -526,7 +533,7 @@ let pipeline = Pipeline::new(
 
 ```text
 1. 输入手机号：`input(phone)`
-2. 校验人机验证：`verify(captcha.slider)`
+2. 签发滑块，等待用户操作后校验：`issue(captcha.slider) → input(answer) → verify(captcha.slider)`
 3. 生成短信验证码：`issue(sms)`
 4. 发送短信：`effect(sms.send)`
 5. 输入短信验证码：`input(code)`
@@ -538,7 +545,9 @@ let pipeline = Pipeline::new(
 
 ```text
 input(phone)          只收集手机号
-captcha.slider        读取用户提交的滑块结果并校验
+issue(captcha.slider) 生成滑块并返回展示数据
+input(answer)         收集滑块编号、类型和位置
+verify(captcha.slider) 校验用户提交的滑块结果
 issue(sms)            生成验证码并写入 Secrets
 effect(sms.send)      从 Secrets 读取验证码并调用短信 Sender
 input(code)           收集用户输入的短信验证码
@@ -557,8 +566,14 @@ let pipeline = Pipeline::new(
         Node::input("phone", vec!["phone".into()])
             // 默认进入 captcha 节点。
             .edge(None::<String>, "captcha"),
-        // 校验滑块结果；通过后进入短信签发。
-        Node::verify("captcha", "captcha.slider")
+        // 生成滑块。把 challenge 中的图片、编号等展示数据返回给页面。
+        Node::issue("captcha", "captcha.slider")
+            .edge(None::<String>, "answer"),
+        // 停在此处。收到用户提交的滑块位置后，再继续执行。
+        Node::input("answer", vec!["id".into(), "captcha_type".into(), "offset_x".into()])
+            .edge(None::<String>, "slider"),
+        // 按签发时的验证码类型校验，成功后才允许签发短信验证码。
+        Node::verify("slider", "captcha.slider")
             .edge(None::<String>, "issue"),
         // 生成短信验证码并把短期材料写入 Secrets。
         Node::issue("issue", "sms")
@@ -579,7 +594,7 @@ let pipeline = Pipeline::new(
 这段配置把业务步骤和能力职责一一对应：
 
 - `phone` 是用户输入节点。
-- `captcha` 是人机校验节点。
+- `captcha` 签发滑块，`answer` 暂停等待输入，`slider` 校验答案。
 - `issue` 生成短信验证码，但不发送短信。
 - `send` 执行短信发送副作用。
 - `code` 是用户输入节点。
@@ -602,6 +617,8 @@ let pipeline = Pipeline::new(
 这里先由密码节点建立身份，再由 `Factors` Store 按这个身份读取 TOTP 绑定。TOTP 校验成功后才算整个 Pipeline 完成；仅密码校验成功不能直接签发最终登录结果。
 
 TOTP Secret 不由 bridge 保存。`Factors` Store 根据调用方身份返回绑定信息，调用方负责 Secret 加密、轮换和解绑。
+
+`Services` 以服务器当前时间校验 TOTP，忽略提交数据里的时间。设备签名也使用服务器时钟检查，允许的时间差为 120 秒。
 
 TOTP 默认使用 SHA-1、6 位、30 秒周期和前后各一个时间步长的容错。需要其他标准参数时，调用方使用 `pkg::totp::Config` 配置 SHA-256/SHA-512、位数、周期和窗口；Secret 仍由调用方绑定和保存。
 
@@ -656,6 +673,8 @@ Passkey 通常分成签发注册/认证选项和校验浏览器返回值：
 bridge 不保存浏览器 Session，也不决定一个用户是否必须启用 Passkey。
 
 ### 5.5 风险分支
+
+Runner 返回的每个路由名都要能匹配一条边。未知或重复路由会报错。如果当前节点还有出边，但返回的路由列表为空，必须配置一条默认边。只有没有出边的节点才能直接结束该分支。
 
 密码校验可以返回命名路由：
 
@@ -731,7 +750,7 @@ let risk = Node::check("risk", "risk")
 Node::effect("join", "audit").join(Join::All)
 ```
 
-`join(Join::All)` 配置在汇聚节点上；只有前面所有已激活分支都到达这个节点，它才会执行。
+`join(Join::All)` 配置在汇聚节点上。两条路径一长一短时，先到的分支会等另一条路径。条件节点没有选中的路径不参与等待。
 
 适合“密码和 Passkey 都必须通过”。任一分支不可重试失败，整体拒绝。
 
@@ -742,7 +761,7 @@ Node::effect("join", "audit").join(Join::All)
 Node::effect("join", "audit").join(Join::Any)
 ```
 
-`join(Join::Any)` 允许任意一条已激活分支成功后继续，其他尚未完成的备用分支会被取消。
+`join(Join::Any)` 在第一条分支成功后继续。只通向该汇聚点的备用分支会取消。共享分支仍可处理其他任务，晚到的结果不会覆盖首个成功结果，也不会再次执行汇聚节点。
 
 适合“密码或 Passkey 任意一种通过”。只有所有分支失败时才拒绝。
 
@@ -760,7 +779,7 @@ Node::verify("captcha", "captcha.slider")
 
 `retries(2)` 是交给 Runner 的失败重试次数；`limit(3)` 是节点在整个图运行期间允许被激活的次数。两者用途不同，循环节点不能只设置 retries。
 
-Pipeline 默认最多执行 128 步。存在回边但没有 `limit` 的图会在发布时被拒绝，避免配置错误造成无限执行。
+每次提交输入、通过或失败都会消耗一步。Pipeline 默认最多执行 128 步。步数用尽后，下一个节点不会调用 Runner，也不会申请外部副作用租约。存在回边但没有 `limit` 的图会在发布时被拒绝，避免配置错误造成无限执行。
 
 Pipeline 的基础模型是有向图：没有回边时就是 DAG；需要重试或循环时可以配置带 `limit` 的回边。也就是说，bridge 不把所有流程强行限制成严格 DAG，但任何回边都必须有节点次数上限和全局步数上限。
 
@@ -772,17 +791,24 @@ bridge 不规定用户名密码、账号查询或密码算法。调用方可以�
 struct CompanyPassword;
 
 impl Runner for CompanyPassword {
+    // 只替换密码校验，保留其他节点原有的执行方式。
+    fn supports(&self, node: &Node) -> bool {
+        matches!(&node.kind, Kind::Verify(code) if code == "password")
+    }
+
     async fn run(&self, node: &Node, context: &Context) -> halo::Result<Output> {
-        let Some(input) = context.data[&node.id].as_object() else {
+        // 读取当前节点的输入，缺少数据时拒绝认证。
+        let Some(input) = context.data.get(&node.id).and_then(serde_json::Value::as_object) else {
             return Ok(Output::Fail {
                 reason: "登录输入无效".into(),
                 retry: false,
             });
         };
-        let account = input["account"].as_str().unwrap_or_default();
-        let password = input["password"].as_str().unwrap_or_default();
+        let account = input.get("account").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let password = input.get("password").and_then(serde_json::Value::as_str).unwrap_or_default();
 
-        if account != "alice" || password != "company-secret" {
+        // 仅演示返回结果。生产环境应调用应用自己的认证服务。
+        if account != "alice" || password != "demo" {
             return Ok(Output::Fail {
                 reason: "账号或密码错误".into(),
                 retry: true,
@@ -791,7 +817,7 @@ impl Runner for CompanyPassword {
 
         Ok(Output::Pass {
             routes: Vec::new(), // 不选择命名分支，沿默认边继续
-            data: serde_json::json!({"source": "company"}), // 传给下游节点
+            data: serde_json::json!({"subject": account, "authenticated": true}), // 对应注册的输出字段
             identity: Some(Identity::new("company", account)), // 认证成功后的身份
             at: halo::pkg::time::now(), // 结果时间
         })
@@ -799,7 +825,7 @@ impl Runner for CompanyPassword {
 }
 ```
 
-`node.id` 用来读取当前节点的数据，`account` 和 `password` 是调用方自己约定的字段。成功返回 `Identity` 后，后续节点可以继续使用这份身份；用户输入不通过时返回 `Output::Fail`，Pipeline 会按节点策略处理。Runner 只有在存储、网络或程序本身出错时才返回 `Error`。
+`node.id` 用来读取当前节点的数据，`account` 和 `password` 来自已注册的固定字段。成功返回 `Identity` 后，后续节点可以继续使用这份身份；用户输入不通过时返回 `Output::Fail`，Pipeline 会按节点策略处理。Runner 只有在存储、网络或程序本身出错时才返回 `Error`。
 
 自定义 Runner 可以读取节点配置：
 
@@ -810,7 +836,7 @@ let mode = node.args.get("mode").and_then(Value::as_str);
 
 `node.args` 来自管理端保存的 PipelineConfig。它适合保存非敏感的行为参数；密钥、密码和 Token 应保存为 Secret 引用，由调用方解析。
 
-如果不支持当前节点，必须返回 `Error::Unsupported`，这样 `Fallback` 才会继续调用默认 Runner：
+用 `supports` 声明自己的处理范围，其余节点交给默认执行器。
 
 ```rust
 // 把自定义 Runner 和默认 Services 组合成一个执行器。
@@ -834,8 +860,9 @@ impl Sender for CompanySms {
         ttl: u64,
     ) -> BoxFuture<'a> {
         Box::pin(async move {
-            // 这里替换成调用方自己的短信 API、签名和错误处理。
-            println!("send {code} to {phone}, ttl={ttl}");
+            // 本地示例只校验参数。真实实现应调用供应商 API 并返回投递结果。
+            // 日志中不要记录手机号和验证码。
+            assert!(!phone.is_empty() && !code.is_empty() && ttl > 0);
             Ok(())
         })
     }
@@ -844,8 +871,6 @@ impl Sender for CompanySms {
 let sender = SmsSender::with(
     SmsConfig {
         enabled: true, // 开启发送通道
-        access_key_id: "company".into(),
-        access_key_secret: "company".into(),
         ..SmsConfig::default()
     },
     CompanySms,
@@ -915,17 +940,17 @@ bridge 的授权码流程和外部 OIDC Provider 授权地址都只接受成对�
 
 因此，“Provider 能换到第三方身份”和“业务登录流程允许这个身份源”是两个步骤；后者由调用方 Runner 和 PipelineConfig 决定。
 
-仓库中的 `examples/provider_pipeline.rs` 展示了 GitHub Profile 进入 Pipeline 后继续执行的最小 Runner。`tests/provider_pipeline.rs` 还覆盖了 state 校验、后续因子和身份不一致拒绝。
+运行 `cargo run --example provider_pipeline` 会启动本机模拟的 GitHub 接口。示例实际发起两次 HTTP 请求，先用授权码换取令牌，再使用令牌读取资料。它无需真实 GitHub 账号。`tests/provider_pipeline.rs` 还覆盖了 state 校验、后续因子和身份不一致拒绝。
 
 一个 GitHub 登录节点的完整数据流可以这样理解：
 
 ```text
-input(code, state, redirect_uri)
+input(code, state)
   → verify(custom.github)
       读取当前节点 payload
-      校验 state / PKCE
+      校验并单次消费 state
       调用 Github::exchange_code_for_profile
-      把 SocialProfile 转成 Identity
+      把 social::Profile 转成 Identity
       返回 Output::Pass
   → 后续审计、TOTP 或完成节点
   → Done
@@ -936,7 +961,9 @@ input(code, state, redirect_uri)
 ```rust
 struct GithubLogin {
     provider: Github,
-    // 调用方自己的 Secrets 实现，用来保存和消费 state / PKCE。
+    // 回调地址固定在服务器配置中，和发起授权时的地址相同。
+    redirect_uri: String,
+    // 调用方保存并单次消费本次授权的 state。
     secrets: AppSecrets,
 }
 
@@ -956,25 +983,20 @@ impl Runner for GithubLogin {
             .get("state")
             .and_then(serde_json::Value::as_str)
             .ok_or(halo::Error::AuthFailed("Missing GitHub state".into()))?;
-        let redirect_uri = data
-            .get("redirect_uri")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(halo::Error::AuthFailed("Missing redirect URI".into()))?;
-
-        // 先用调用方自己的 Secrets 校验并单次消费 state / PKCE。
+        // 匹配本次授权请求，拒绝过期、重复或不匹配的回调。
         self.secrets.take_state(state).await?;
 
         // Provider 只负责第三方协议，不查询本地用户，也不做账号绑定。
         let profile = self
             .provider
-            .exchange_code_for_profile(code, redirect_uri)
+            .exchange_code_for_profile(code, &self.redirect_uri)
             .await?;
-        let identity: Identity = profile.clone().into();
+        let identity: Identity = profile.into();
 
         Ok(Output::Pass {
             routes: Vec::new(),
             // 只把后续流程需要的资料交给 Pipeline，不把 access_token 放进去。
-            data: serde_json::to_value(profile)?,
+            data: serde_json::json!({"subject": identity.subject}),
             identity: Some(identity),
             at: halo::pkg::time::now(),
         })
@@ -1008,18 +1030,19 @@ let reference = halo::bridge::secret("sms.tencent.secret");
 副作用节点可以配置只执行一次：
 
 ```rust
-// once 防止同一个 Run 重复写审计。
-// idempotency 用于调用方跨进程 Effects 存储的幂等 Key。
-Node::effect("audit", "audit")
-    .once(true)
-    .idempotency("login-audit")
+// 在同一次登录中只执行一次。跨进程执行时默认使用 Run ID 和节点 ID 组合成键。
+let audit = Node::effect("audit", "audit").once(true);
+
+// 如果应用已有唯一的操作编号，可以显式提供完整的键。不要让不同登录共用固定字符串。
+let send = Node::effect("send", "sms.send")
+    .idempotency(format!("sms:{operation_id}"));
 ```
 
 `once(true)` 让同一个 Run 不重复执行该副作用，`idempotency` 则提供跨进程幂等 Key。审计、短信发送、邮件发送等有外部影响的节点应考虑这两个字段。
 
 跨进程运行时，实现 `Effects`，并让 `begin(key, timeout)` 在自己的存储中原子占用 Key。返回 `New { lease }` 表示当前进程拿到执行租约，返回 `Busy` 表示其他进程仍在执行，返回 `Done` 表示已经有完成结果。存储必须把 `timeout` 写入租约过期时间，进程崩溃后才能重新接管；`complete(key, lease, effect)` 和 `cancel(key, lease)` 只能由持有相同 lease 的执行者成功。Pipeline 不绑定 Redis、数据库或具体 async runtime。
 
-节点的 `timeout` 会作为副作用租约时长，并在 Runner 返回后检查已用时间。要中断一个一直不返回的异步任务，调用方仍需在自己的 runtime 中包裹 Runner；bridge 不持有 runtime，也不会替调用方取消任务。没有配置节点 `timeout` 时，副作用租约默认 60 秒。`retries` 只对 Runner 返回的可重试存储、网络和通知错误计数，超过次数后流程进入 `Deny`。
+节点的 `timeout` 会作为副作用租约时长，并在 Runner 返回后检查已用时间。要中断一个一直不返回的异步任务，调用方仍需在自己的 runtime 中包裹 Runner；bridge 不持有 runtime，也不会替调用方取消任务。没有配置节点 `timeout` 时，副作用租约默认 60 秒。`retries` 同时限制可重试的认证失败、超时和暂时性错误。次数耗尽后，该分支按失败处理。
 
 一个 `Effects` 存储至少要保证：同一个 key 只能有一个有效 lease；过期 lease 可以被新执行接管；旧 lease 不能提交 `complete` 或 `cancel`；完成结果在后续重复执行时返回 `Done`。这套规则由调用方在 Redis、数据库或其他原子存储中实现。
 
@@ -1029,14 +1052,14 @@ Device 提供 RSA-SHA256 nonce 证明、启停、时间窗口和单次 nonce 消
 
 Passkey 提供 WebAuthn 注册、认证、计数器条件更新和凭证状态更新。认证 state 的单次保存和消费由调用方通过 `Secrets` 完成。
 
-SAML 使用 `saml-rs` 提供协议解析和签名校验。`SamlAuth::new` 只接受配置和 IdP 元数据，不维护用户或会话。`start` 返回浏览器要提交的 `SamlDispatch` 和可序列化的 `SamlTracker`；调用方把 tracker 存在自己的短期认证状态中，回调时传给 `check_state`。IdP 主动登录使用 `check`。两个校验入口都必须传入调用方实现的原子重放缓存，没有缓存就不会接受响应，避免同一断言被重复使用。
+SAML 使用 `saml-rs` 提供协议解析和签名校验。`SamlAuth::new` 只接受配置和 IdP 元数据，不维护用户或会话。`start` 返回浏览器要提交的 `Dispatch` 和可序列化的 `Tracker`；调用方把 tracker 存在自己的短期认证状态中，回调时传给 `check_state`。IdP 主动登录使用 `check`。两个校验入口都必须传入调用方实现的原子重放缓存，没有缓存就不会接受响应，避免同一断言被重复使用。
 
 ```rust
-use halo::factor::enterprise::{Dispatch, SamlAuth, SamlConfig, Trust};
+use halo::factor::enterprise::{Dispatch, SamlAuth, Trust};
 use saml::InMemoryReplayCache;
 use std::time::SystemTime;
 
-let saml = SamlAuth::new(&SamlConfig {
+let saml = SamlAuth::new(&halo::bridge::factor::enterprise::saml::Config {
     idp_entity_id: "https://idp.example.com/metadata".into(),
     idp_sso_url: "https://idp.example.com/sso".into(),
     metadata: idp_metadata.into(),
@@ -1045,10 +1068,11 @@ let saml = SamlAuth::new(&SamlConfig {
     sp_acs_url: "https://app.example.com/saml/acs".into(),
 })?;
 let (dispatch, tracker) = saml.start(Some("login-transaction"))?;
+// 发起跳转前保存关联信息，两种响应方式都需要它。
+save_tracker(tracker)?;
 match dispatch {
     Dispatch::Post { action, fields } => {
         // 调用方把 action 和 fields 渲染为自动提交表单。
-        save_tracker(tracker)?;
         submit_post(action, fields)?;
     }
     Dispatch::Redirect(url) => redirect(url),
@@ -1079,7 +1103,7 @@ LDAP 配置支持 `timeout`，单位为秒，默认 8 秒，用于限制连接�
 
 ### 10.1 Token
 
-Token 只接收调用方传入的 `Identity`，不查询用户表，也不创建 Session：
+调用方提供 `User` 或 `Identity`，Token 模块负责签发和校验。用户查询和 Session 由应用处理。
 
 每个应用 Token 都必须指定 `audience`。通常使用应用 ID 或 OIDC `client_id`。签发时传入同一个值，校验时使用 `verify_access` 或 `verify_refresh` 传入期望的值。bridge 不会把一个应用签发的 Token 当成另一个应用的 Token 接受。
 
@@ -1127,12 +1151,12 @@ let claims = token.verify_access("halo-console", &access)?;
 签发、检查和单次消费由两个模块分别负责。下面示例只展示不涉及存储的签发和检查；生产环境使用 `verifier::Magic::take` 配合调用方的 `Secrets` 原子消费：
 
 ```rust
-use halo::bridge::{MagicLinkConfig, validator};
+use halo::bridge::{magic, validator};
 
-let config = MagicLinkConfig {
+let config = magic::Config {
     base_url: "https://login.example/magic".into(),
     signing_secret: "replace-with-a-random-secret-at-least-32-bytes".into(),
-    ttl_seconds: 900,
+    ttl: 900,
 };
 let (token, url) = validator::issuer::Magic::issue(
     config.clone(),
@@ -1142,29 +1166,30 @@ let (token, url) = validator::issuer::Magic::issue(
 )?;
 let payload = validator::verifier::Magic::verify(config, &token)?;
 assert_eq!(payload.email, "alice@example.com");
-println!("send this URL through the caller's mail sender: {url}");
+// 把 url 交给应用的邮件通道，避免把完整登录链接写入日志。
+assert!(url.starts_with("https://login.example/magic"));
 ```
 
 ### 10.3 Captcha
 
-验证码同样拆成签发和校验两个步骤。签发结果交给页面，校验成功后再签发短期通过凭证：
+使用 `Services` 时，签发节点必须指定 `captcha.image`、`captcha.slider`、`captcha.rotate` 或 `captcha.click`。校验节点可以指定相同类型，也可以使用 `captcha` 校验已签发的任一类型。下例演示直接调用签发与校验模块。
 
 ```rust
-use halo::bridge::validator::{issuer::Captcha as Issue, verifier::captcha::{Captcha, CaptchaType, CaptchaVerifyReq}};
+use halo::bridge::validator::{issuer::Captcha as Issue, verifier::Captcha, captcha::{Kind, Answer}};
 
-let challenge = Issue::default().issue(&secrets, CaptchaType::Slider).await?;
+let challenge = Issue::default().issue(&secrets, Kind::Slider).await?;
 // 页面根据 challenge.slider 展示滑块，用户提交 offset_x 后进入下面的校验。
-Captcha::default().verify(&secrets, &CaptchaVerifyReq {
+Captcha::default().verify(&secrets, &Answer {
     id: challenge.id.clone(),
-    captcha_type: CaptchaType::Slider,
+    captcha_type: Kind::Slider,
     text: None,
-    offset_x: Some(128),
+    offset_x: Some(offset_from_page), // 读取页面实际提交的位置。
     angle: None,
     points: None,
 }).await?;
 let pass = Issue::default().token(&secrets, &challenge.id, 300).await?;
-// 后续登录请求使用 verifier::captcha::Captcha::take 单次消费 pass。
-let _ = pass;
+// 下一次请求中消费通过凭证。相同凭证只能成功使用一次。
+assert!(Captcha::default().take(&secrets, &pass).await?);
 ```
 
 `secrets` 是调用方实现的 `Secrets`；bridge 不规定验证码 Key 的租户、应用或平台命名方式。
@@ -1230,7 +1255,7 @@ match pipeline.run(&mut run, &runner).await? {
 cargo run --example pipeline_linear
 # 运行风险分支和 All/Any 示例。
 cargo run --example pipeline_graph
-# 运行自动执行节点的 Runner 示例。
+# 运行逐步校验和拒绝示例。
 cargo run --example pipeline_runner
 # 运行自定义认证和 Fallback 示例。
 cargo run --example pipeline_custom
@@ -1242,9 +1267,9 @@ cargo run --example sender_custom
 
 这些命令都在 bridge 仓库根目录执行；它们只演示 Pipeline 和能力组合，不会连接真实用户库或真实短信网关。
 
-- `pipeline_linear`：手机号验证码、密码加 TOTP、密码加 Passkey。
+- `pipeline_linear`：手机号加滑块和短信验证码、密码加 TOTP。
 - `pipeline_graph`：风险分支、`Join::All` 和 `Join::Any`。
-- `pipeline_runner`：调用方自动执行节点的 Runner。
+- `pipeline_runner`：逐步执行账号密码校验，分别验证通过和拒绝。
 - `pipeline_custom`：自定义用户名密码和 `Fallback`。
 - `provider_pipeline`：GitHub Provider、state 校验和 Identity 进入 Pipeline。
 - `sender_custom`：自定义短信供应商。
@@ -1278,12 +1303,12 @@ cargo bench --bench security
 
 `Cards::add`、`Cards::arg` 和 `Cards::version` 是公开的能力注册接口。应用启动时把内置能力和自己的 `custom.*` 能力加入 `Cards`，发布配置时调用 `compile_with`；未知能力、未知参数、类型不匹配或版本不一致都会被拒绝。`Cards` 只描述允许配置什么，不执行节点。
 
-`Services` 只绑定固定内置能力码。调用方扩展或替换单个能力时实现自己的 `Runner`，再使用 `Fallback::new(custom, services)` 组合，不需要复制整个 `Services`。自定义 Runner 返回 `Error::Unsupported` 时才会回退；业务拒绝和临时错误会原样返回。每次登录只加载已经发布的 Pipeline，能力表在应用启动时建立。
+`Services` 只绑定固定内置能力码。调用方扩展或替换单个能力时实现自己的 `Runner`，再使用 `Fallback::new(custom, services)` 组合，不需要复制整个 `Services`。无法处理的节点按 `supports` 和能力版本选择执行器。认证拒绝不会转交备用执行器。每次登录只加载已经发布的 Pipeline，能力表在应用启动时建立。
 
-节点 `timeout` 是 bridge 对节点结果的超时判定。调用方可以使用 `Pipeline::execute_until` 传入自己的 `deadline` 和取消信号；方法只在节点开始前和结束后检查边界，真正的网络请求中断由调用方运行时取消外层 future。带 `once` 或 `idempotency` 的副作用节点使用 `Effects` 租约，调用方存储负责原子占用、完成、取消和过期接管。
+节点 `timeout` 是 bridge 对节点结果的超时判定。调用方可以使用 `Pipeline::execute_until` 传入自己的 `deadline` 和取消信号；执行前已取消或超过截止时间会返回 `Retry`。节点一旦提交，调用方就会收到实际结果。运行中的网络请求由调用方运行时中断。带 `once` 或 `idempotency` 的副作用节点使用 `Effects` 租约，调用方存储负责原子占用、完成、取消和过期接管。
 
-`Context`、节点输入、Evidence 和可恢复 `Run` 有 JSON 大小、深度、字段数和字符串长度限制；Provider JSON 使用 `pkg::http::json` 限制响应体大小。对有明确类型边界的 API，使用 `Sensitive<T>` 标记密码、验证码、Token 和 Secret；JSON 状态仍会执行字段清理，作为最后一道保护。持久化 Run 前调用 `Run::clear`，并由调用方存储设置 TTL。
+`Context`、节点输入、Evidence 和可恢复 `Run` 有 JSON 大小、深度、字段数和字符串长度限制；Provider JSON 使用 `pkg::http::json` 限制响应体大小。对有明确类型边界的 API，使用 `Sensitive<T>` 标记密码、验证码、Token 和 Secret；JSON 状态仍会执行字段清理，作为最后一道保护。持久化前先把下次仍需使用的短期数据交给调用方安全存储，然后用 `Run::clear` 清除敏感值并设置存储 TTL。清理掉尚未校验的输入后，后续执行会重新请求输入。
 
 包含客户端密钥、SMTP 密码、短信密钥、LDAP 密码、Token、授权码或 Passkey 状态的公共模型不提供默认 `Debug` 输出，避免调用日志意外打印认证材料；需要记录时只记录主体、Provider、节点和结果等非敏感摘要。
 
-风险节点统一读取 `RiskContext` 和 `UserHistory`，输出 `allow`、`mfa` 或 `block` 路由；调用方可以把 `mfa` 接到 TOTP、Passkey 或短信节点。频控和锁定使用同一个可替换的 `Limits` trait，但方法语义分开。`allow` 只判断当前节点的发送或执行窗口，`count` 统计认证失败并返回锁定决策，`reset` 清除认证成功后的连续失败状态。调用方可以为发送频控和认证锁定使用不同的 key 或不同的存储。重认证由 `rules::Reauth` 表达，身份、租户和策略存储仍由调用方负责。
+风险节点统一读取 `RiskContext` 和 `UserHistory`，输出 `allow`、`mfa` 或 `block` 路由；调用方可以把 `mfa` 接到 TOTP、Passkey 或短信节点。频控和锁定使用同一个可替换的 `Limits` trait，但方法语义分开。`allow` 只判断当前节点的发送或执行窗口，`count` 统计认证失败并返回锁定决策，`reset` 清除认证成功后的连续失败状态。存储故障等运行错误不会计入用户的失败次数。校验节点进入 `Retry` 后需要重新提交输入。调用方可以为发送频控和认证锁定使用不同的 key 或不同的存储。重认证由 `rules::Reauth` 表达，身份、租户和策略存储仍由调用方负责。

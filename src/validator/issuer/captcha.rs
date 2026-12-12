@@ -6,11 +6,11 @@ pub mod rotate;
 pub mod slider;
 
 pub use self::{click::Click, image::Image, rotate::Rotate, slider::Slider};
-use crate::validator::captcha::{CaptchaChallenge, CaptchaType};
+use crate::validator::captcha::{Kind, Puzzle};
 
 /// 人机验证码签发。
 pub struct Captcha {
-    ttl_seconds: u64,
+    ttl: u64,
 }
 
 impl Default for Captcha {
@@ -20,23 +20,17 @@ impl Default for Captcha {
 }
 
 impl Captcha {
-    pub fn new(ttl_seconds: u64) -> Self {
-        Self {
-            ttl_seconds: ttl_seconds.max(1),
-        }
+    pub fn new(ttl: u64) -> Self {
+        Self { ttl: ttl.max(1) }
     }
 
-    pub async fn issue<K: Secrets>(
-        &self,
-        kv: &K,
-        captcha_type: CaptchaType,
-    ) -> Result<CaptchaChallenge> {
+    pub async fn issue<K: Secrets>(&self, kv: &K, captcha_type: Kind) -> Result<Puzzle> {
         let id = format!("cap_{}", uuid::Uuid::new_v4().simple());
         let key = format!("cap:{id}");
         let (answer, challenge) = match captcha_type {
-            CaptchaType::Image => {
+            Kind::Image => {
                 let (answer, background) = Image::issue(4);
-                let challenge = CaptchaChallenge {
+                let challenge = Puzzle {
                     id: id.clone(),
                     captcha_type,
                     background,
@@ -46,9 +40,9 @@ impl Captcha {
                 };
                 (answer, challenge)
             }
-            CaptchaType::Slider => {
+            Kind::Slider => {
                 let (target, background, slider, y) = Slider::issue();
-                let challenge = CaptchaChallenge {
+                let challenge = Puzzle {
                     id: id.clone(),
                     captcha_type,
                     background,
@@ -58,9 +52,9 @@ impl Captcha {
                 };
                 (target.to_string(), challenge)
             }
-            CaptchaType::Rotate => {
+            Kind::Rotate => {
                 let (target, background) = Rotate::issue();
-                let challenge = CaptchaChallenge {
+                let challenge = Puzzle {
                     id: id.clone(),
                     captcha_type,
                     background,
@@ -70,11 +64,11 @@ impl Captcha {
                 };
                 (target.to_string(), challenge)
             }
-            CaptchaType::Click => {
+            Kind::Click => {
                 let (points, prompt, background) = Click::issue();
                 let answer =
                     serde_json::to_string(&points).map_err(|e| Error::Internal(e.to_string()))?;
-                let challenge = CaptchaChallenge {
+                let challenge = Puzzle {
                     id: id.clone(),
                     captcha_type,
                     background,
@@ -91,9 +85,9 @@ impl Captcha {
         let attempts_key = format!("cap:attempts:{id}");
         let type_key = format!("cap:type:{id}");
         let write = async {
-            kv.set(&attempts_key, "0", self.ttl_seconds).await?;
-            kv.set(&type_key, &type_value, self.ttl_seconds).await?;
-            kv.set(&key, &answer, self.ttl_seconds).await
+            kv.set(&attempts_key, "0", self.ttl).await?;
+            kv.set(&type_key, &type_value, self.ttl).await?;
+            kv.set(&key, &answer, self.ttl).await
         }
         .await;
         if let Err(error) = write {

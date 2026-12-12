@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum CaptchaType {
+pub enum Kind {
     Image,
     Slider,
     Rotate,
@@ -17,9 +17,9 @@ pub struct TargetPoint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CaptchaChallenge {
+pub struct Puzzle {
     pub id: String,
-    pub captcha_type: CaptchaType,
+    pub captcha_type: Kind,
     pub background: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slider: Option<String>,
@@ -30,9 +30,9 @@ pub struct CaptchaChallenge {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CaptchaVerifyReq {
+pub struct Answer {
     pub id: String,
-    pub captcha_type: CaptchaType,
+    pub captcha_type: Kind,
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]

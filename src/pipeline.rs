@@ -16,4 +16,13 @@ pub use run::{Effect, Progress, Run};
 #[cfg(feature = "full")]
 pub use services::Services;
 
+mod contract;
+mod effect;
 mod engine;
+mod execute;
+mod graph;
+mod restore;
+mod route;
+mod schema;
+#[cfg(test)]
+mod tests;

@@ -9,12 +9,11 @@ use crate::store::{
     Decision, Devices, Events, Factors, Limits, Noop, Passkeys, Rule, Secrets, Users,
 };
 use crate::types::User;
+use crate::validator::captcha;
 use crate::validator::issuer::{Captcha as CaptchaIssue, Code, Passkey as PasskeyIssue};
 use crate::validator::sender::{Notify, NotifyChannel};
+use crate::validator::verifier::Captcha as CaptchaVerify;
 use crate::validator::verifier::Passkey as PasskeyVerify;
-use crate::validator::verifier::captcha::{
-    Captcha as CaptchaVerify, CaptchaType, CaptchaVerifyReq,
-};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -48,7 +47,7 @@ enum Handler {
 
 #[derive(Debug, Clone)]
 struct Table {
-    values: BTreeMap<(Slot, String), Handler>,
+    values: BTreeMap<Slot, BTreeMap<&'static str, Handler>>,
 }
 
 impl Table {
@@ -66,7 +65,6 @@ impl Table {
             Slot::Issue,
             &[
                 "device",
-                "captcha",
                 "captcha.image",
                 "captcha.slider",
                 "captcha.rotate",
@@ -118,9 +116,9 @@ impl Table {
         table
     }
 
-    fn add(&mut self, slot: Slot, codes: &[&str], handler: Handler) {
+    fn add(&mut self, slot: Slot, codes: &[&'static str], handler: Handler) {
         for code in codes {
-            self.values.insert((slot, (*code).into()), handler);
+            self.values.entry(slot).or_default().insert(*code, handler);
         }
     }
 
@@ -132,7 +130,7 @@ impl Table {
             Kind::Effect(code) => (Slot::Effect, code),
             Kind::Input => return None,
         };
-        self.values.get(&(slot, code.clone())).copied()
+        self.values.get(&slot)?.get(code.as_str()).copied()
     }
 }
 
@@ -246,17 +244,33 @@ impl<S, U, F, P, E, D, L> Services<S, U, F, P, E, D, L> {
         self
     }
 
-    pub(super) fn rule(&self, node: &Node) -> Option<Rule> {
-        let args = node.args.as_object()?;
-        let limit = args.get("limit").and_then(Value::as_u64)? as u32;
-        let window = args.get("window").and_then(Value::as_u64)?;
-        if limit == 0 || window == 0 {
-            return None;
+    fn rule(node: &Node) -> Result<Option<Rule>> {
+        let Some(args) = node.args.as_object() else {
+            return Ok(None);
+        };
+        if !["limit", "window", "lock"]
+            .iter()
+            .any(|key| args.contains_key(*key))
+        {
+            return Ok(None);
         }
-        Some(
-            Rule::new(limit, window)
-                .lock(args.get("lock").and_then(Value::as_u64).unwrap_or_default()),
-        )
+        let invalid = || Error::Internal(format!("Invalid limit rule: {}", node.id));
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let window = args
+            .get("window")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let lock = match args.get("lock") {
+            None => 0,
+            Some(v) => v.as_u64().ok_or_else(invalid)?,
+        };
+        Ok(Some(Rule::new(limit, window).lock(lock)))
     }
 
     pub(super) async fn allow(
@@ -268,7 +282,7 @@ impl<S, U, F, P, E, D, L> Services<S, U, F, P, E, D, L> {
     where
         L: Limits,
     {
-        let Some(rule) = self.rule(node) else {
+        let Some(rule) = Self::rule(node)? else {
             return Ok(None);
         };
         let key = limit_key(node, context, data);
@@ -292,6 +306,7 @@ impl<S, U, F, P, E, D, L> Services<S, U, F, P, E, D, L> {
                 self.limits.reset(&key).await?;
                 Ok(value)
             }
+            Err(error) if rejection(&error).is_none() => Err(error),
             Err(error) => match self.limits.count(&key, rule).await? {
                 Decision::Allow => Err(error),
                 Decision::Deny { retry_after } => Err(Error::AuthFailed(format!(
@@ -313,6 +328,9 @@ where
     L: Limits,
 {
     fn supports(&self, node: &Node) -> bool {
+        if !matches!(node.kind, Kind::Input | Kind::Check(_)) && Self::rule(node).is_err() {
+            return false;
+        }
         match &node.kind {
             Kind::Input => true,
             Kind::Check(_) | Kind::Issue(_) | Kind::Verify(_) | Kind::Effect(_) => self
@@ -347,17 +365,22 @@ where
     }
 }
 
-fn failure(error: Error) -> Result<Output> {
-    let retry = match &error {
+fn rejection(error: &Error) -> Option<bool> {
+    match error {
         Error::InvalidCredentials
         | Error::InvalidVerificationCode
         | Error::VerificationCodeExpired
         | Error::CaptchaFailed(_)
         | Error::CaptchaExpired
         | Error::WebAuthnError(_)
-        | Error::MagicLinkError(_) => true,
-        Error::UserNotFound | Error::UserDisabled | Error::RiskBlocked(_) => false,
-        _ => return Err(error),
+        | Error::MagicLinkError(_) => Some(true),
+        Error::UserNotFound | Error::UserDisabled | Error::RiskBlocked(_) => Some(false),
+        _ => None,
+    }
+}
+fn failure(error: Error) -> Result<Output> {
+    let Some(retry) = rejection(&error) else {
+        return Err(error);
     };
     Ok(Output::Fail {
         reason: error.to_string(),
@@ -408,12 +431,12 @@ fn is_risk(kind: &Kind) -> bool {
     matches!(kind, Kind::Check(code) if matches!(code.as_str(), "risk" | "risk.score"))
 }
 
-fn captcha_type(kind: &str) -> Result<CaptchaType> {
+fn captcha_type(kind: &str) -> Result<captcha::Kind> {
     match kind.rsplit('.').next().unwrap_or(kind) {
-        "image" => Ok(CaptchaType::Image),
-        "slider" => Ok(CaptchaType::Slider),
-        "rotate" => Ok(CaptchaType::Rotate),
-        "click" => Ok(CaptchaType::Click),
+        "image" => Ok(captcha::Kind::Image),
+        "slider" => Ok(captcha::Kind::Slider),
+        "rotate" => Ok(captcha::Kind::Rotate),
+        "click" => Ok(captcha::Kind::Click),
         _ => Err(Error::Unsupported(format!(
             "Unsupported pipeline captcha: {kind}"
         ))),

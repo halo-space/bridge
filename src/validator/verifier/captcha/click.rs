@@ -1,4 +1,4 @@
-use super::types::TargetPoint;
+use crate::validator::captcha::TargetPoint;
 
 /// 点选验证码答案校验。
 pub struct Click;

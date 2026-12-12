@@ -10,7 +10,7 @@ pub enum Trust {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SamlConfig {
+pub struct Config {
     pub idp_entity_id: String,
     pub idp_sso_url: String,
     pub metadata: String,

@@ -27,7 +27,7 @@ bridge 只负责校验 Run 的 Pipeline 版本、配置 Hash、节点状态和�
 
 bridge 不保存失败的 Effect 中间结果。外部操作成功后，调用方可以根据业务需要记录完成结果和日志。
 
-短信、邮件验证码等通知流程重试时创建新的 Run。新 Run 根据场景和目标地址读取仍在有效期内的验证码，存在时复用并跳过重复发送，没有时才重新签发和发送。
+重试通知流程时，调用方可以创建新的 Run，并按下文的重试策略决定是否复用验证码。
 
 外部服务执行结果和调用方 Run 保存之间的事务一致性由调用方负责，bridge 不把不同存储和外部服务强行放进同一个事务。
 
@@ -73,9 +73,7 @@ bridge 只负责使用调用方传入的密钥签发和校验 Token，并遵守�
 
 ## 外部依赖记录
 
-Passkey 的 RSA 预发布依赖和 SAML 的 `chrono` 间接依赖来自上游库，不属于 bridge 自有代码问题。bridge 保持自己的 RSA 和 `jiff` 实现，不覆盖上游版本，也不为了消除间接依赖删除已有能力。
-
-本轮 `cargo audit` 已确认 bridge 自有的 `sad-rsa` 已升级到 `0.10.6`。剩余 RSA 公告来自 `webauthn-rs` 使用的 `crypto-glue` 和预发布 `rsa`，`chrono` 来自 `saml-rs`，`pin-project-lite` 是间接依赖的 yanked 警告。它们需要等待上游升级，当前不修改 bridge 的协议实现或强行替换 Passkey、SAML 依赖。
+启用 `enterprise` 功能时，`saml-rs` 通过 `bergshamra-keys` 和 `tsp-ltv` 间接引入 `chrono`。RustSec 已将其标记为[停止维护](https://rustsec.org/advisories/RUSTSEC-2026-0543.html)。等待上游迁移后，用 `cargo tree -i chrono` 和 `cargo audit` 复查。Bridge 自身使用 `jiff`。
 
 ## 已完成：RSA 多密钥按 `kid` 校验
 
@@ -117,7 +115,7 @@ Passkey 的 RSA 预发布依赖和 SAML 的 `chrono` 间接依赖来自上游库
 5. 多路 route 是否要在 bridge 内真正并发执行。当前 fan-out 会同时激活多个逻辑分支，但 Runner 按队列串行执行。
 6. OIDC 低层接口是否强制非空 `state`、`redirect_uri`、`client_id` 和必要的 `nonce`。当前这些参数部分交给调用方校验，低层自由度较高但安全护栏较弱。
 7. 社交和企业 Provider 是否需要统一的协议接口。当前每个 Provider 都有独立方法，页面按配置动态选择时需要调用方自己编写分派 Runner。
-8. `SocialProfile.raw` 是否默认保留完整第三方响应。它便于业务扩展，也增加了调用方误保存敏感字段的风险。
+8. `social::Profile.raw` 是否默认保留完整第三方响应。它便于业务扩展，也增加了调用方误保存敏感字段的风险。
 9. Refresh Token 是否需要 Family 级别的重用检测、撤销和风险告警。当前只限制绝对生命周期并消费单个旧 Token。
 10. `Secrets` 的 `take_if`、`claim`、`incr` 是否需要补充更严格的原子性和过期语义文档，避免不同存储实现产生不同并发结果。
 

@@ -12,7 +12,7 @@ impl Unknown {
 }
 
 impl Sender for Unknown {
-    fn send<'a>(&'a self, _phone: &'a str, _code: &'a str, _ttl_secs: u64) -> BoxFuture<'a> {
+    fn send<'a>(&'a self, _phone: &'a str, _code: &'a str, _ttl: u64) -> BoxFuture<'a> {
         let provider = self.provider.clone();
         Box::pin(async move {
             Err(Error::SmsFailed(format!(

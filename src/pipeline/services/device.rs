@@ -21,31 +21,32 @@ where
                 .ok_or_else(|| Error::AuthFailed("Missing field: at".into()))?,
             signature: string(data, "signature")?,
         };
-        let now = data
-            .get("now")
-            .and_then(Value::as_i64)
-            .unwrap_or_else(crate::pkg::time::now);
-        let window = data.get("window").and_then(Value::as_i64).unwrap_or(120);
+        let now = crate::pkg::time::now();
+        let window = 120;
         let device = self
             .devices
             .find(&device_id)
             .await?
-            .ok_or_else(|| Error::AuthFailed("Device not found".into()))?;
+            .ok_or(Error::InvalidCredentials)?;
         if let Some(identity) = &context.identity
             && identity.subject != device.subject
         {
-            return Err(Error::AuthFailed("Device identity mismatch".into()));
+            return Err(Error::InvalidCredentials);
         }
-        device.verify(&proof, now, window)?;
+        // 仅在适配层将设备凭证拒绝转换成认证失败，存储错误仍向上返回。
+        device
+            .verify(&proof, now, window)
+            .map_err(|error| match error {
+                Error::AuthFailed(_) => Error::InvalidCredentials,
+                other => other,
+            })?;
         if self
             .secrets
             .take(&device.nonce_key(&proof.nonce))
             .await?
             .is_none()
         {
-            return Err(Error::AuthFailed(
-                "Device proof is expired or already used".into(),
-            ));
+            return Err(Error::InvalidCredentials);
         }
         let subject = device.subject.clone();
         let mut used = device;

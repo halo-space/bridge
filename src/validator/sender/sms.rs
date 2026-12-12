@@ -67,7 +67,7 @@ pub type BoxFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 /// 短信供应商适配器。新增供应商只需实现该接口。
 pub trait Sender: Send + Sync {
-    fn send<'a>(&'a self, phone: &'a str, code: &'a str, ttl_secs: u64) -> BoxFuture<'a>;
+    fn send<'a>(&'a self, phone: &'a str, code: &'a str, ttl: u64) -> BoxFuture<'a>;
 }
 
 #[derive(Clone)]
@@ -135,7 +135,7 @@ impl SmsSender {
         self.config.enabled && self.validate().is_ok()
     }
 
-    pub async fn send_code(&self, phone: &str, code: &str, ttl_secs: u64) -> Result<()> {
+    pub async fn send_code(&self, phone: &str, code: &str, ttl: u64) -> Result<()> {
         if self.unsupported {
             return Err(Error::SmsFailed(format!(
                 "Unsupported SMS provider: {}",
@@ -156,7 +156,7 @@ impl SmsSender {
             );
             return Ok(());
         }
-        self.sender.send(phone, code, ttl_secs).await
+        self.sender.send(phone, code, ttl).await
     }
 }
 
@@ -205,12 +205,7 @@ mod tests {
     async fn custom_sender_reuses_sms_facade() {
         struct Test;
         impl Sender for Test {
-            fn send<'a>(
-                &'a self,
-                _phone: &'a str,
-                _code: &'a str,
-                _ttl_secs: u64,
-            ) -> BoxFuture<'a> {
+            fn send<'a>(&'a self, _phone: &'a str, _code: &'a str, _ttl: u64) -> BoxFuture<'a> {
                 Box::pin(async { Ok(()) })
             }
         }

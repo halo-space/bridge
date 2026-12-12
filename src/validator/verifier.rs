@@ -6,7 +6,7 @@ pub mod passkey;
 pub mod recovery;
 pub mod totp;
 
-pub use captcha::{Captcha, CaptchaChallenge, CaptchaType, CaptchaVerifyReq};
+pub use captcha::Captcha;
 pub use magic::Magic;
 pub use passcode::Passcode;
 #[cfg(feature = "passkey")]

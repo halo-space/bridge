@@ -1,12 +1,12 @@
 use crate::error::Result;
-use crate::factor::basic::magic::{self, MagicLinkConfig};
+use crate::factor::basic::magic::{self, Config};
 use crate::store::Secrets;
 
 pub struct Magic;
 
 impl Magic {
     pub fn issue(
-        config: MagicLinkConfig,
+        config: Config,
         email: &str,
         subject: Option<&str>,
         scene: &str,
@@ -16,7 +16,7 @@ impl Magic {
     }
 
     pub async fn create<K: Secrets>(
-        config: MagicLinkConfig,
+        config: Config,
         kv: &K,
         email: &str,
         subject: Option<&str>,

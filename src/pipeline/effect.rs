@@ -1,0 +1,88 @@
+use super::run::clean;
+use super::*;
+use crate::error::{Error, Result};
+
+impl Node {
+    pub(super) fn effect_key(&self) -> Option<&str> {
+        (matches!(self.kind, Kind::Effect(_)) && (self.once || self.idempotency.is_some()))
+            .then(|| self.idempotency.as_deref().unwrap_or(&self.id))
+    }
+}
+
+impl Pipeline {
+    pub(super) fn replay(&self, run: &mut Run, node: &Node, effect: Effect) -> Result<Progress> {
+        run.protect(&node.output, &effect.data);
+        let data = clean(effect.data, &run.sensitive);
+        self.apply(
+            run,
+            Event::Pass {
+                node: node.id.clone(),
+                routes: effect.routes,
+                data,
+                identity: effect.identity,
+                at: effect.at,
+            },
+        )
+    }
+
+    /// 仅对配置为单次执行的 Effect 使用外部租约。先在副本上验证全部状态变化，
+    /// 再保存与本地缓存完全相同的脱敏结果，最后提交这份副本。
+    pub async fn execute_with<R: Runner, E: Effects>(
+        &self,
+        run: &mut Run,
+        runner: &R,
+        effects: &E,
+    ) -> Result<Progress> {
+        if let Some(progress) = self.stopped(run)? {
+            return Ok(progress);
+        }
+        let node = self.current(run)?;
+        let Some(local) = node.effect_key() else {
+            return self.execute(run, runner).await;
+        };
+        if !runner.supports(node) {
+            return Err(Error::Unsupported(node.id.clone()));
+        }
+        let key = node
+            .idempotency
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", run.run_id, node.id));
+        let lease = match effects.begin(&key, node.timeout.unwrap_or(60)).await? {
+            Claim::Done(effect) => return self.replay(run, node, effect),
+            Claim::Busy => {
+                return Ok(Progress::Retry {
+                    node: node.id.clone(),
+                    reason: "Pipeline effect is running in another process".into(),
+                });
+            }
+            Claim::New { lease } => lease,
+        };
+        let event = match self.invoke(run, node, runner).await {
+            Ok(event @ Event::Pass { .. }) => event,
+            result => {
+                effects.cancel(&key, &lease).await?;
+                return self.apply(run, result?);
+            }
+        };
+        let mut next = run.clone();
+        let progress = match self.apply(&mut next, event) {
+            Ok(progress) if !matches!(progress, Progress::Deny { .. }) => progress,
+            result => {
+                effects.cancel(&key, &lease).await?;
+                let progress = result?;
+                *run = next;
+                return Ok(progress);
+            }
+        };
+        let Some(effect) = next.effects.get(local) else {
+            effects.cancel(&key, &lease).await?;
+            return Err(Error::Internal("Missing effect result".into()));
+        };
+        if let Err(error) = effects.complete(&key, &lease, effect.clone()).await {
+            effects.cancel(&key, &lease).await?;
+            return Err(error);
+        }
+        *run = next;
+        Ok(progress)
+    }
+}

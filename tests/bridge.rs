@@ -1,6 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use halo::factor::basic::magic::MagicLinkConfig;
+use halo::bridge::captcha::{Answer, Kind, TargetPoint};
+use halo::factor::basic::magic::Config;
 use halo::factor::enterprise::Dispatch;
 use halo::factor::oidc;
 use halo::factor::passkey::Passkey;
@@ -14,8 +15,8 @@ use halo::validator::issuer::{
     Captcha as IssueCaptcha, Magic as IssueMagic, Passkey as IssuePasskey,
 };
 use halo::validator::verifier::captcha::{
-    Captcha as VerifyCaptcha, CaptchaType, CaptchaVerifyReq, Click as VerifyClick,
-    Image as VerifyImage, Rotate as VerifyRotate, Slider as VerifySlider, TargetPoint,
+    Captcha as VerifyCaptcha, Click as VerifyClick, Image as VerifyImage, Rotate as VerifyRotate,
+    Slider as VerifySlider,
 };
 use halo::validator::verifier::{Magic as VerifyMagic, Passkey as VerifyPasskey};
 use halo::{factor, token};
@@ -101,7 +102,7 @@ async fn test_oidc_state_and_nonce_are_single_use() {
 
 #[test]
 fn test_saml_fixture_and_replay_cache() {
-    let saml = factor::enterprise::SamlAuth::new(&factor::enterprise::SamlConfig {
+    let saml = factor::enterprise::SamlAuth::new(&factor::enterprise::saml::Config {
         idp_entity_id: "https://idp.example.com/bridge".into(),
         idp_sso_url: "https://idp.example.com/bridge/sso".into(),
         metadata: include_str!("fixtures/saml_metadata.xml").into(),
@@ -158,7 +159,7 @@ fn test_rsa_crypto_decrypt() {
 #[tokio::test]
 async fn test_social_and_enterprise_providers() {
     // 1. GitHub 授权跳转链接与用户数据解析
-    let gh = factor::social::Github::new(factor::social::GithubConfig {
+    let gh = factor::social::Github::new(factor::social::github::Config {
         client_id: "gh_client_123".into(),
         client_secret: "gh_secret_456".into(),
         scope: None,
@@ -182,7 +183,7 @@ async fn test_social_and_enterprise_providers() {
     assert_eq!(profile.email, Some("octocat@github.com".into()));
 
     // 2. 微信登录授权链接
-    let wx = factor::social::Wechat::new(factor::social::WechatConfig {
+    let wx = factor::social::Wechat::new(factor::social::wechat::Config {
         app_id: "wx123456789".into(),
         app_secret: "wxsecret".into(),
         scope: None,
@@ -202,7 +203,7 @@ async fn test_social_and_enterprise_providers() {
     assert_eq!(wx_profile.openid, "wx-openid");
     assert_eq!(wx_profile.unionid.as_deref(), Some("wx-unionid"));
 
-    let google = factor::social::Google::new(factor::social::GoogleConfig {
+    let google = factor::social::Google::new(factor::social::google::Config {
         client_id: "google-client".into(),
         client_secret: "google-secret".into(),
         scope: None,
@@ -227,7 +228,7 @@ async fn test_social_and_enterprise_providers() {
     assert_eq!(google_profile.email.as_deref(), Some("google@example.com"));
 
     // 3. 企业微信与钉钉
-    let wecom = factor::enterprise::Wecom::new(factor::enterprise::WecomConfig {
+    let wecom = factor::enterprise::Wecom::new(factor::enterprise::wecom::Config {
         corp_id: "corp_123".into(),
         agent_id: "1000002".into(),
         corp_secret: "secret".into(),
@@ -237,7 +238,7 @@ async fn test_social_and_enterprise_providers() {
         .unwrap();
     assert!(wecom_url.contains("appid=corp_123"));
 
-    let dt = factor::enterprise::Dingtalk::new(factor::enterprise::DingtalkConfig {
+    let dt = factor::enterprise::Dingtalk::new(factor::enterprise::dingtalk::Config {
         client_id: "dt_app_id".into(),
         client_secret: "dt_secret".into(),
     });
@@ -246,7 +247,7 @@ async fn test_social_and_enterprise_providers() {
         .unwrap();
     assert!(dt_url.contains("client_id=dt_app_id"));
 
-    let ldap = factor::enterprise::LdapConfig {
+    let ldap = factor::enterprise::ldap::Config {
         server_url: "ldap://127.0.0.1:389".into(),
         base_dn: "dc=example,dc=com".into(),
         bind_dn: "cn=admin,dc=example,dc=com".into(),
@@ -257,7 +258,7 @@ async fn test_social_and_enterprise_providers() {
     let ldap_identity = factor::enterprise::LdapAuth::identity("alice");
     assert_eq!(ldap_identity.provider, "ldap");
     assert_eq!(ldap_identity.subject, "alice");
-    let invalid_filter = factor::enterprise::LdapConfig {
+    let invalid_filter = factor::enterprise::ldap::Config {
         user_search_filter: "(uid=*)".into(),
         ..ldap
     };
@@ -274,7 +275,7 @@ async fn test_social_and_enterprise_providers() {
           </md:IDPSSODescriptor>
         </md:EntityDescriptor>
     "#;
-    let saml = factor::enterprise::SamlAuth::new(&factor::enterprise::SamlConfig {
+    let saml = factor::enterprise::SamlAuth::new(&factor::enterprise::saml::Config {
         idp_entity_id: "https://idp.example.com/saml".into(),
         idp_sso_url: "https://idp.example.com/saml/sso".into(),
         metadata: saml_metadata.into(),
@@ -313,7 +314,7 @@ fn test_token_issue_and_verify() {
     };
 
     let (access, refresh) = service
-        .issue_tokens("halo-console", &user)
+        .issue("halo-console", &user)
         .expect("issue tokens failed");
     let claims = service
         .verify_access("halo-console", &access)
@@ -345,7 +346,7 @@ fn test_token_issue_and_verify() {
         i64::MAX,
         i64::MAX,
     );
-    assert!(overflow.issue_tokens("halo-console", &user).is_err());
+    assert!(overflow.issue("halo-console", &user).is_err());
 }
 
 #[test]
@@ -379,7 +380,7 @@ fn test_token_issue_and_verify_rs256_and_jwks() {
 
     // 2. 签发并校验 RS256 Token
     let (access, _refresh) = service
-        .issue_tokens("halo-client", &user)
+        .issue("halo-client", &user)
         .expect("issue rs256 tokens");
     let claims = service
         .verify_access("halo-client", &access)
@@ -897,10 +898,10 @@ async fn test_captcha_service_flow() {
 
     // 1. 生成滑块挑战
     let challenge = issuer
-        .issue(&kv, CaptchaType::Slider)
+        .issue(&kv, Kind::Slider)
         .await
         .expect("generate failed");
-    assert_eq!(challenge.captcha_type, CaptchaType::Slider);
+    assert_eq!(challenge.captcha_type, Kind::Slider);
     assert!(challenge.slider.is_some());
 
     // 获取存入的正确 X 坐标
@@ -915,9 +916,9 @@ async fn test_captcha_service_flow() {
         .unwrap();
 
     // 2. 错误偏移核验失败 (一次性销毁防爆破)
-    let fail_req = CaptchaVerifyReq {
+    let fail_req = Answer {
         id: challenge.id.clone(),
-        captcha_type: CaptchaType::Slider,
+        captcha_type: Kind::Slider,
         text: None,
         offset_x: Some(answer_x + 50),
         angle: None,
@@ -925,9 +926,9 @@ async fn test_captcha_service_flow() {
     };
     assert!(verifier.verify(&kv, &fail_req).await.is_err());
 
-    let type_mismatch = CaptchaVerifyReq {
+    let type_mismatch = Answer {
         id: challenge.id.clone(),
-        captcha_type: CaptchaType::Image,
+        captcha_type: Kind::Image,
         text: Some("wrong type".into()),
         offset_x: None,
         angle: None,
@@ -937,7 +938,7 @@ async fn test_captcha_service_flow() {
 
     // 同一个挑战并发提交时，Secrets 的原子消费保证最多一个请求成功。
     let concurrent = issuer
-        .issue(&kv, CaptchaType::Image)
+        .issue(&kv, Kind::Image)
         .await
         .expect("generate concurrent challenge failed");
     let answer = kv
@@ -947,9 +948,9 @@ async fn test_captcha_service_flow() {
         .get(&format!("cap:{}", concurrent.id))
         .cloned()
         .unwrap();
-    let request = || CaptchaVerifyReq {
+    let request = || Answer {
         id: concurrent.id.clone(),
-        captcha_type: CaptchaType::Image,
+        captcha_type: Kind::Image,
         text: Some(answer.clone()),
         offset_x: None,
         angle: None,
@@ -965,7 +966,7 @@ async fn test_captcha_service_flow() {
 
     // 3. 重新生成并正确核验
     let challenge2 = issuer
-        .issue(&kv, CaptchaType::Slider)
+        .issue(&kv, Kind::Slider)
         .await
         .expect("generate failed");
     assert!(issuer.token(&kv, &challenge2.id, 300).await.is_err());
@@ -979,9 +980,9 @@ async fn test_captcha_service_flow() {
         .parse()
         .unwrap();
 
-    let success_req = CaptchaVerifyReq {
+    let success_req = Answer {
         id: challenge2.id.clone(),
-        captcha_type: CaptchaType::Slider,
+        captcha_type: Kind::Slider,
         text: None,
         offset_x: Some(answer2_x + 2), // 2px 误差在 ±5 容差范围内
         angle: None,
@@ -1013,10 +1014,10 @@ async fn test_captcha_service_flow() {
 #[tokio::test]
 async fn test_magic_link_single_use() {
     let kv = MemSecrets::new();
-    let config = MagicLinkConfig {
+    let config = Config {
         base_url: "https://auth.halo.local/magic".into(),
         signing_secret: "a-long-test-secret-for-magic-links".into(),
-        ttl_seconds: 60,
+        ttl: 60,
     };
     let (token, _) = IssueMagic::create(config.clone(), &kv, "User@Example.com", None, "login")
         .await
@@ -1027,10 +1028,10 @@ async fn test_magic_link_single_use() {
     assert_eq!(first.email, "user@example.com");
     assert!(VerifyMagic::take(config, &kv, &token).await.is_err());
 
-    let overflow = MagicLinkConfig {
+    let overflow = Config {
         base_url: "https://auth.halo.local/magic".into(),
         signing_secret: "a-long-test-secret-for-magic-links".into(),
-        ttl_seconds: u64::MAX,
+        ttl: u64::MAX,
     };
     assert!(IssueMagic::issue(overflow, "user@example.com", None, "login").is_err());
 }
@@ -1490,7 +1491,7 @@ fn test_custom_claims_token_injection() {
     custom.insert("employee_id".into(), serde_json::json!("HALO-999"));
 
     let (access, _) = service
-        .issue_tokens_with_claims("client-web", &user, Some(custom))
+        .issue_with_claims("client-web", &user, Some(custom))
         .unwrap();
 
     let claims = service.verify_access("client-web", &access).unwrap();

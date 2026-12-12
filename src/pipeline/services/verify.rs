@@ -21,8 +21,11 @@ where
         if kind == "captcha" || kind.starts_with("captcha.") {
             return self
                 .finish(guard, async {
-                    let req: CaptchaVerifyReq = serde_json::from_value(data.clone())
+                    let req: captcha::Answer = serde_json::from_value(data.clone())
                         .map_err(|e| Error::CaptchaFailed(e.to_string()))?;
+                    if kind != "captcha" && captcha_type(kind)? != req.captcha_type {
+                        return Err(Error::CaptchaFailed("Captcha type mismatch".into()));
+                    }
                     self.captcha_verify.verify(&self.secrets, &req).await?;
                     let token = self
                         .captcha_issue
@@ -77,10 +80,8 @@ where
         if kind == "totp" {
             let account = string(data, "account")?;
             let code = string(data, "code")?;
-            let timestamp = data
-                .get("timestamp")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| crate::pkg::time::now() as u64);
+            // 输入中的时间不参与校验，算法层仍支持显式传入测试时间。
+            let timestamp = crate::pkg::time::now() as u64;
             return self
                 .finish(guard, async {
                     let user = TotpCode::authenticate(

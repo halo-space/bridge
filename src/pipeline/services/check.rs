@@ -34,17 +34,28 @@ where
                 at: crate::pkg::time::now(),
             });
         }
-        if kind == "identity" && context.identity.is_some() {
-            return Ok(pass(Value::Null));
+        if kind == "identity" {
+            return Ok(if context.identity.is_some() {
+                pass(Value::Null)
+            } else {
+                Output::Fail {
+                    reason: "Missing authenticated identity".into(),
+                    retry: false,
+                }
+            });
         }
         if kind == "present" {
             let data = context.data.get(&node.id);
-            for field in node.input.keys() {
-                let present = data
-                    .and_then(|value| value.get(field))
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| !value.trim().is_empty());
-                if !present {
+            for (field, spec) in &node.input {
+                let value = data.and_then(|values| values.get(field));
+                if !spec.required && value.is_none_or(Value::is_null) {
+                    continue;
+                }
+                if value.is_none_or(|v| {
+                    !super::super::contract::matches_kind(v, &spec.kind)
+                        || v.is_null()
+                        || v.as_str().is_some_and(|s| s.trim().is_empty())
+                }) {
                     return Ok(Output::Fail {
                         reason: format!("Missing field: {field}"),
                         retry: false,

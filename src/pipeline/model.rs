@@ -8,8 +8,13 @@ use std::collections::BTreeMap;
 /// 明确标记不应进入日志、审计或可恢复运行状态的值。
 /// JSON 上下文仍会保留字段名清理作为最后一道防线；调用方在有类型边界的
 /// API 中应优先使用此类型，并只在真正需要的位置调用 `expose`。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Sensitive<T>(pub T);
+impl<T> std::fmt::Debug for Sensitive<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sensitive([redacted])")
+    }
+}
 
 impl<T> Sensitive<T> {
     pub fn new(value: T) -> Self {
@@ -47,6 +52,7 @@ pub struct Edge {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum Join {
     #[default]
     All,
@@ -80,8 +86,8 @@ pub struct Node {
 impl Node {
     pub fn input(id: impl Into<String>, names: Vec<String>) -> Self {
         let input = names
-            .iter()
-            .map(|field| (field.clone(), Field::new("any", false)))
+            .into_iter()
+            .map(|field| (field, Field::new("any", false)))
             .collect();
         Self {
             id: id.into(),
@@ -234,15 +240,15 @@ impl Context {
         {
             return Err(Error::AuthFailed("Pipeline context is too large".into()));
         }
-        check_value(&self.request, 0)?;
+        check_shape(&self.request, 0)?;
         for value in self.meta.values() {
-            check_value(value, 0)?;
+            check_shape(value, 0)?;
         }
         for value in self.data.values() {
-            check_value(value, 0)?;
+            check_shape(value, 0)?;
         }
         for item in &self.evidence {
-            check_value(&item.data, 0)?;
+            check_shape(&item.data, 0)?;
         }
         Ok(())
     }
@@ -252,7 +258,13 @@ impl Context {
     /// Run 内部会保留完整流程状态，但 Runner 只应看到当前节点继承到的
     /// 数据。这样自定义 Runner 不会因为读取 Context 而混用其他分支的输入。
     /// `request`、`meta` 和已经确认的身份仍按调用方上下文传入。
-    pub(crate) fn view(&self, node: &str, data: Option<&Value>, evidence: &[Evidence]) -> Self {
+    pub(crate) fn view(
+        &self,
+        node: &str,
+        data: Option<&Value>,
+        evidence: Vec<Evidence>,
+        names: &std::collections::BTreeSet<String>,
+    ) -> Self {
         let mut current = Map::new();
         if let Some(data) = data {
             current.insert(node.to_string(), data.clone());
@@ -261,30 +273,34 @@ impl Context {
             protocol: self.protocol.clone(),
             connection: self.connection.clone(),
             identity: self.identity.clone(),
-            request: clean(self.request.clone()),
+            request: clean(self.request.clone(), names),
             meta: self
                 .meta
                 .iter()
-                .filter(|(key, _)| !super::run::secret_name(key))
-                .map(|(key, value)| (key.clone(), clean(value.clone())))
+                .filter(|(key, _)| !super::run::private(key, names))
+                .map(|(key, value)| (key.clone(), clean(value.clone(), names)))
                 .collect(),
             data: current,
-            evidence: evidence.to_vec(),
+            evidence,
         }
     }
 }
 
 pub(crate) fn check_value(value: &Value, depth: usize) -> Result<()> {
-    if depth > MAX_VALUE_DEPTH {
-        return Err(Error::AuthFailed(
-            "Pipeline value is too deeply nested".into(),
-        ));
-    }
     if serde_json::to_vec(value)
         .map(|bytes| bytes.len() > MAX_VALUE_BYTES)
         .unwrap_or(true)
     {
         return Err(Error::AuthFailed("Pipeline value is too large".into()));
+    }
+    check_shape(value, depth)
+}
+
+fn check_shape(value: &Value, depth: usize) -> Result<()> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(Error::AuthFailed(
+            "Pipeline value is too deeply nested".into(),
+        ));
     }
     match value {
         Value::String(text) if text.len() > MAX_STRING_BYTES => {
@@ -297,7 +313,7 @@ pub(crate) fn check_value(value: &Value, depth: usize) -> Result<()> {
                 ));
             }
             for value in object.values() {
-                check_value(value, depth + 1)?;
+                check_shape(value, depth + 1)?;
             }
             Ok(())
         }
@@ -308,7 +324,7 @@ pub(crate) fn check_value(value: &Value, depth: usize) -> Result<()> {
                 ));
             }
             for value in values {
-                check_value(value, depth + 1)?;
+                check_shape(value, depth + 1)?;
             }
             Ok(())
         }
@@ -416,9 +432,29 @@ where
         self.primary.supports(node) || self.backup.supports(node)
     }
 
+    fn version(&self, node: &Node) -> u16 {
+        if self.primary.supports(node) {
+            self.primary.version(node)
+        } else {
+            self.backup.version(node)
+        }
+    }
+
     async fn run(&self, node: &Node, context: &Context) -> Result<Output> {
+        if !self.primary.supports(node) {
+            return if self.backup.supports(node) {
+                self.backup.run(node, context).await
+            } else {
+                Err(Error::Unsupported(node.id.clone()))
+            };
+        }
         match self.primary.run(node, context).await {
-            Err(Error::Unsupported(_)) => self.backup.run(node, context).await,
+            Err(Error::Unsupported(_))
+                if self.backup.supports(node)
+                    && self.primary.version(node) == self.backup.version(node) =>
+            {
+                self.backup.run(node, context).await
+            }
             result => result,
         }
     }
