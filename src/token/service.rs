@@ -1,4 +1,4 @@
-use super::claims::Claims;
+use super::claims::{Claims, Subject};
 use super::jwks::JwksResponse;
 use crate::error::{Error, Result};
 use crate::store::Secrets;
@@ -13,6 +13,7 @@ pub struct Token {
     rsa_public_pem: Option<String>,
     rsa_public_keys: Option<JwksResponse>,
     issuer: String,
+    include_provider: bool,
     access_token_ttl: i64,
     refresh_token_ttl: i64,
     key_id: Option<String>,
@@ -31,6 +32,7 @@ impl Token {
             rsa_public_pem: None,
             rsa_public_keys: None,
             issuer: issuer.into(),
+            include_provider: false,
             access_token_ttl,
             refresh_token_ttl,
             key_id: None,
@@ -51,6 +53,7 @@ impl Token {
             rsa_public_pem: Some(public_pem.into()),
             rsa_public_keys: None,
             issuer: issuer.into(),
+            include_provider: false,
             access_token_ttl,
             refresh_token_ttl,
             key_id: None,
@@ -77,10 +80,21 @@ impl Token {
             rsa_public_pem: None,
             rsa_public_keys: Some(keys),
             issuer: issuer.into(),
+            include_provider: false,
             access_token_ttl,
             refresh_token_ttl,
             key_id: Some(kid),
         })
+    }
+
+    /// 签发 Access、Refresh 和 ID Token 时保留身份来源。
+    ///
+    /// 调用方决定 `Identity.subject`。刷新只继承已验证的来源，旧令牌没有来源时仍省略。
+    /// 该选项仅控制签发，验签后可直接读取 `Claims.provider`。
+    #[must_use]
+    pub fn with_provider(mut self) -> Self {
+        self.include_provider = true;
+        self
     }
 
     /// 为 RS256 Token 设置与 JWKS 对应的密钥编号。
@@ -129,13 +143,14 @@ impl Token {
         identity: &Identity,
         scope: Option<String>,
     ) -> Result<String> {
-        self.issue_access_subject(
-            &identity.subject,
-            identity.name.as_deref().or(identity.email.as_deref()),
+        let claims = self.claims(
+            "access",
+            identity.into(),
             audience.into(),
             scope,
-            None,
-        )
+            serde_json::Map::new(),
+        )?;
+        self.sign(&claims)
     }
 
     /// 为统一身份签发带扩展 Claims 的 Access Token 和 Refresh Token。
@@ -146,148 +161,112 @@ impl Token {
         scope: Option<String>,
         custom_claims: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<(String, String)> {
-        self.issue_subject(
-            &identity.subject,
-            identity.name.as_deref().or(identity.email.as_deref()),
-            audience.into(),
-            scope,
-            custom_claims,
-            None,
-        )
+        self.issue_subject(identity.into(), audience.into(), scope, custom_claims, None)
     }
 
     fn issue_subject(
         &self,
-        subject: &str,
-        username: Option<&str>,
+        subject: Subject<'_>,
         audience: String,
         scope: Option<String>,
         custom_claims: Option<serde_json::Map<String, serde_json::Value>>,
         refresh_iat: Option<i64>,
     ) -> Result<(String, String)> {
-        self.validate_config()?;
-        if subject.trim().is_empty() {
-            return Err(Error::TokenError("Token subject cannot be empty".into()));
+        let access = self.claims(
+            "access",
+            subject,
+            audience,
+            scope,
+            validate_custom(custom_claims)?,
+        )?;
+        if self.refresh_token_ttl <= 0 {
+            return Err(Error::TokenError(
+                "Refresh token TTL must be positive".into(),
+            ));
         }
-        let audience = audience_value(audience)?;
-        let custom_claims = validate_custom(custom_claims)?;
-        let now = crate::pkg::time::now();
-        let access_exp = now
-            .checked_add(self.access_token_ttl)
-            .ok_or_else(|| Error::TokenError("Access token TTL is too large".into()))?;
-        let refresh_origin = refresh_iat.unwrap_or(now);
-        let refresh_exp = refresh_origin
+
+        // 两种 Token 共用同一份主体、来源和授权范围。刷新有效期始终从首次签发起算。
+        let origin = refresh_iat.unwrap_or(access.iat);
+        let exp = origin
             .checked_add(self.refresh_token_ttl)
             .ok_or_else(|| Error::TokenError("Refresh token TTL is too large".into()))?;
-        if refresh_exp <= now {
+        if exp <= access.iat {
             return Err(Error::TokenError("Refresh token lifetime has ended".into()));
         }
-        let username = username.unwrap_or(subject).to_string();
-
-        // 1. Access Token（携带身份载荷和自定义扩展字段）
-        let access_claims = Claims {
-            kind: "access".into(),
-            sub: subject.to_string(),
-            iss: self.issuer.clone(),
-            aud: Some(audience.clone()),
-            exp: access_exp,
-            iat: now,
-            nbf: now,
-            jti: uuid::Uuid::new_v4().to_string(),
-            username: username.clone(),
-            scope: scope.clone(),
-            custom: custom_claims.clone(),
-        };
-
-        // 2. Refresh Token。refresh_iat 固定整条轮换链的起点，避免无限滑动续期。
-        let mut refresh_custom = custom_claims.clone();
-        refresh_custom.insert(
-            "refresh_iat".into(),
-            serde_json::Value::Number(refresh_origin.into()),
-        );
-        let refresh_claims = Claims {
+        let mut refresh = Claims {
             kind: "refresh".into(),
-            sub: subject.to_string(),
-            iss: self.issuer.clone(),
-            aud: Some(audience),
-            exp: refresh_exp,
-            iat: now,
-            nbf: now,
+            exp,
             jti: uuid::Uuid::new_v4().to_string(),
-            username,
-            scope,
-            custom: refresh_custom,
+            ..access.clone()
         };
+        refresh.custom.insert("refresh_iat".into(), origin.into());
 
-        let (access_token, refresh_token) = if let Some(ref priv_pem) = self.rsa_private_pem {
-            let key = EncodingKey::from_rsa_pem(priv_pem.as_bytes())
-                .map_err(|e| Error::TokenError(format!("Invalid RSA private key: {e}")))?;
-            let mut header = Header::new(Algorithm::RS256);
-            header.kid = self.key_id.clone();
-
-            let at = encode(&header, &access_claims, &key)
-                .map_err(|e| Error::TokenError(e.to_string()))?;
-            let rt = encode(&header, &refresh_claims, &key)
-                .map_err(|e| Error::TokenError(e.to_string()))?;
-            (at, rt)
-        } else {
-            let key = EncodingKey::from_secret(self.secret.as_bytes());
-            let header = Header::default();
-
-            let at = encode(&header, &access_claims, &key)
-                .map_err(|e| Error::TokenError(e.to_string()))?;
-            let rt = encode(&header, &refresh_claims, &key)
-                .map_err(|e| Error::TokenError(e.to_string()))?;
-            (at, rt)
+        let (header, key) = self.signer()?;
+        let sign = |claims: &Claims| {
+            encode(&header, claims, &key).map_err(|e| Error::TokenError(e.to_string()))
         };
-
-        Ok((access_token, refresh_token))
+        Ok((sign(&access)?, sign(&refresh)?))
     }
 
-    fn issue_access_subject(
+    // 所有签发入口在这里决定是否写入来源，不能从扩展字段或刷新请求推断。
+    fn claims(
         &self,
-        subject: &str,
-        username: Option<&str>,
+        kind: &str,
+        subject: Subject<'_>,
         audience: String,
         scope: Option<String>,
-        custom_claims: Option<serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<String> {
+        custom: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Claims> {
         self.validate_signing_config()?;
-        if subject.trim().is_empty() {
+        if subject.sub.trim().is_empty() {
             return Err(Error::TokenError("Token subject cannot be empty".into()));
         }
+        let provider = if self.include_provider {
+            validate_provider(subject.provider)?;
+            subject.provider.map(str::to_owned)
+        } else {
+            None
+        };
         let audience = audience_value(audience)?;
         let now = crate::pkg::time::now();
-        let expires_at = now
-            .checked_add(self.access_token_ttl)
-            .ok_or_else(|| Error::TokenError("Access token TTL is too large".into()))?;
-        let claims = Claims {
-            kind: "access".into(),
-            sub: subject.to_string(),
+        let exp = now.checked_add(self.access_token_ttl).ok_or_else(|| {
+            let name = if kind == "id" { "ID" } else { "Access" };
+            Error::TokenError(format!("{name} token TTL is too large"))
+        })?;
+        Ok(Claims {
+            kind: kind.into(),
+            sub: subject.sub.into(),
+            provider,
             iss: self.issuer.clone(),
             aud: Some(audience),
-            exp: expires_at,
+            exp,
             iat: now,
             nbf: now,
             jti: uuid::Uuid::new_v4().to_string(),
-            username: username.unwrap_or(subject).to_string(),
+            username: subject.username.into(),
             scope,
-            custom: validate_custom(custom_claims)?,
-        };
-        if let Some(ref private) = self.rsa_private_pem {
+            custom,
+        })
+    }
+
+    fn signer(&self) -> Result<(Header, EncodingKey)> {
+        if let Some(private) = &self.rsa_private_pem {
             let key = EncodingKey::from_rsa_pem(private.as_bytes())
                 .map_err(|e| Error::TokenError(format!("Invalid RSA private key: {e}")))?;
             let mut header = Header::new(Algorithm::RS256);
             header.kid = self.key_id.clone();
-            encode(&header, &claims, &key).map_err(|e| Error::TokenError(e.to_string()))
+            Ok((header, key))
         } else {
-            encode(
-                &Header::default(),
-                &claims,
-                &EncodingKey::from_secret(self.secret.as_bytes()),
-            )
-            .map_err(|e| Error::TokenError(e.to_string()))
+            Ok((
+                Header::default(),
+                EncodingKey::from_secret(self.secret.as_bytes()),
+            ))
         }
+    }
+
+    fn sign(&self, claims: &Claims) -> Result<String> {
+        let (header, key) = self.signer()?;
+        encode(&header, claims, &key).map_err(|e| Error::TokenError(e.to_string()))
     }
 
     /// 校验并解析指定应用的 Access Token。
@@ -331,63 +310,22 @@ impl Token {
         nonce: Option<String>,
         scope: Option<String>,
     ) -> Result<String> {
-        self.issue_id_subject(
-            &identity.subject,
-            identity.name.as_deref().or(identity.email.as_deref()),
-            audience,
-            nonce,
-            scope,
-        )
+        self.issue_id_subject(identity.into(), audience, nonce, scope)
     }
 
     fn issue_id_subject(
         &self,
-        subject: &str,
-        username: Option<&str>,
+        subject: Subject<'_>,
         audience: String,
         nonce: Option<String>,
         scope: Option<String>,
     ) -> Result<String> {
-        self.validate_signing_config()?;
-        if subject.trim().is_empty() {
-            return Err(Error::TokenError("Token subject cannot be empty".into()));
-        }
-        let audience = audience_value(audience)?;
-        let now = crate::pkg::time::now();
-        let expires_at = now
-            .checked_add(self.access_token_ttl)
-            .ok_or_else(|| Error::TokenError("ID token TTL is too large".into()))?;
         let mut custom = serde_json::Map::new();
         if let Some(nonce) = nonce {
-            custom.insert("nonce".into(), serde_json::Value::String(nonce));
+            custom.insert("nonce".into(), nonce.into());
         }
-        let claims = Claims {
-            kind: "id".into(),
-            sub: subject.to_string(),
-            iss: self.issuer.clone(),
-            aud: Some(audience),
-            exp: expires_at,
-            iat: now,
-            nbf: now,
-            jti: uuid::Uuid::new_v4().to_string(),
-            username: username.unwrap_or(subject).to_string(),
-            scope,
-            custom,
-        };
-        if let Some(ref private) = self.rsa_private_pem {
-            let key = EncodingKey::from_rsa_pem(private.as_bytes())
-                .map_err(|e| Error::TokenError(format!("Invalid RSA private key: {e}")))?;
-            let mut header = Header::new(Algorithm::RS256);
-            header.kid = self.key_id.clone();
-            encode(&header, &claims, &key).map_err(|e| Error::TokenError(e.to_string()))
-        } else {
-            encode(
-                &Header::default(),
-                &claims,
-                &EncodingKey::from_secret(self.secret.as_bytes()),
-            )
-            .map_err(|e| Error::TokenError(e.to_string()))
-        }
+        let claims = self.claims("id", subject, audience, scope, custom)?;
+        self.sign(&claims)
     }
 
     pub fn verify_id(&self, audience: &str, token: &str, nonce: Option<&str>) -> Result<Claims> {
@@ -411,13 +349,7 @@ impl Token {
             .get("nonce")
             .and_then(|value| value.as_str())
             .map(str::to_string);
-        self.issue_id_subject(
-            &claims.sub,
-            Some(&claims.username),
-            audience,
-            nonce,
-            claims.scope.clone(),
-        )
+        self.issue_id_subject(claims.into(), audience, nonce, claims.scope.clone())
     }
 
     pub async fn verify_live<K: Secrets>(
@@ -456,8 +388,7 @@ impl Token {
             .clone()
             .ok_or_else(|| Error::TokenError("Refresh token audience is missing".into()))?;
         self.issue_subject(
-            &claims.sub,
-            Some(&claims.username),
+            claims.into(),
             audience,
             claims.scope.clone(),
             Some(custom_claims),
@@ -514,17 +445,8 @@ impl Token {
         }
         .map_err(|e| Error::TokenError(e.to_string()))?;
 
+        validate_provider(token_data.claims.provider.as_deref())?;
         Ok(token_data.claims)
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate_signing_config()?;
-        if self.refresh_token_ttl <= 0 {
-            return Err(Error::TokenError(
-                "Refresh token TTL must be positive".into(),
-            ));
-        }
-        Ok(())
     }
 
     fn validate_signing_config(&self) -> Result<()> {
@@ -560,6 +482,13 @@ impl Token {
             (None, None) => Ok(()),
         }
     }
+}
+
+fn validate_provider(provider: Option<&str>) -> Result<()> {
+    if provider.is_some_and(|name| name.trim().is_empty()) {
+        return Err(Error::TokenError("Token provider cannot be empty".into()));
+    }
+    Ok(())
 }
 
 fn validate_keys(keys: &JwksResponse, active: &str) -> Result<()> {
@@ -607,6 +536,7 @@ fn validate_custom(
             key.as_str(),
             "kind"
                 | "sub"
+                | "provider"
                 | "iss"
                 | "aud"
                 | "exp"
@@ -650,6 +580,7 @@ mod tests {
         let claims = Claims {
             kind: "refresh".into(),
             sub: "subject".into(),
+            provider: None,
             iss: "halo".into(),
             aud: Some("client".into()),
             exp: crate::pkg::time::now() + 60,

@@ -1,3 +1,4 @@
+use super::Reason;
 use super::run::{Effect, clean};
 use crate::error::{Error, Result};
 use crate::types::Identity;
@@ -352,23 +353,29 @@ pub enum Event {
     },
     Fail {
         node: String,
-        reason: String,
+        reason: Reason,
         retry: bool,
     },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Output {
+    /// 终止整个流程。可选路由只能指向一个终止副作用，用于在拒绝前写入审计。
+    Deny {
+        reason: Reason,
+        route: Option<String>,
+        data: Value,
+        at: i64,
+    },
     Pass {
         routes: Vec<String>,
         data: Value,
         identity: Option<Identity>,
         at: i64,
     },
-    Fail {
-        reason: String,
-        retry: bool,
-    },
+    /// 当前分支失败。Locked 直接尝试其他可用分支，Limited 暂停本节点等待重试。
+    /// 其他原因仅在 retry 为 true 且节点尚有重试次数时允许重试。
+    Fail { reason: Reason, retry: bool },
 }
 
 /// 调用方提供的节点执行器。执行器内部调用现有 issuer、sender、verifier 和 factor。
@@ -376,6 +383,15 @@ pub enum Output {
 pub trait Runner: Send + Sync {
     fn supports(&self, _node: &Node) -> bool {
         true
+    }
+
+    /// 发布和执行共用的节点检查。内置 Runner 会列出缺失的依赖。
+    fn validate(&self, node: &Node) -> Result<()> {
+        if self.supports(node) {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(node.id.clone()))
+        }
     }
 
     fn version(&self, _node: &Node) -> u16 {
@@ -430,6 +446,17 @@ where
 {
     fn supports(&self, node: &Node) -> bool {
         self.primary.supports(node) || self.backup.supports(node)
+    }
+
+    fn validate(&self, node: &Node) -> Result<()> {
+        if self.primary.supports(node) {
+            self.primary.validate(node)
+        } else {
+            match self.backup.validate(node) {
+                Err(Error::Unsupported(_)) => self.primary.validate(node),
+                result => result,
+            }
+        }
     }
 
     fn version(&self, node: &Node) -> u16 {

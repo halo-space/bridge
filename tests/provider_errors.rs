@@ -15,9 +15,7 @@ async fn providers_surface_network_failures() {
     })
     .auth(DEAD);
     assert!(matches!(
-        github
-            .exchange_code_for_profile("code", "https://app/callback")
-            .await,
+        github.exchange("code", "https://app/callback").await,
         Err(Error::Transient(_))
     ));
 
@@ -29,7 +27,7 @@ async fn providers_surface_network_failures() {
     .auth(DEAD);
     assert!(
         google
-            .exchange_code_for_profile("code", "https://app/callback")
+            .exchange("code", "https://app/callback")
             .await
             .is_err()
     );
@@ -40,19 +38,14 @@ async fn providers_surface_network_failures() {
         scope: None,
     })
     .api(DEAD);
-    assert!(wechat.exchange_code_for_profile("code").await.is_err());
+    assert!(wechat.exchange("code").await.is_err());
 
     let feishu = Feishu::new(feishu::Config {
         app_id: "id".into(),
         app_secret: "secret".into(),
     })
     .api(DEAD);
-    assert!(
-        feishu
-            .exchange_code_for_profile("code", "https://app/callback")
-            .await
-            .is_err()
-    );
+    assert!(feishu.exchange("code").await.is_err());
 
     let wecom = Wecom::new(wecom::Config {
         corp_id: "id".into(),
@@ -60,14 +53,14 @@ async fn providers_surface_network_failures() {
         corp_secret: "secret".into(),
     })
     .api(DEAD);
-    assert!(wecom.exchange_code_for_user("code").await.is_err());
+    assert!(wecom.exchange("code").await.is_err());
 
     let dingtalk = Dingtalk::new(dingtalk::Config {
         client_id: "id".into(),
         client_secret: "secret".into(),
     })
     .api(DEAD);
-    assert!(dingtalk.exchange_code_for_user("code").await.is_err());
+    assert!(dingtalk.exchange("code").await.is_err());
 }
 
 async fn endpoint(body: &'static str) -> String {
@@ -125,9 +118,7 @@ async fn providers_surface_business_errors() {
     })
     .auth(endpoint(r#"{"error":"bad_code","error_description":"invalid code"}"#).await);
     oauth_error(
-        github
-            .exchange_code_for_profile("code", "https://app/callback")
-            .await,
+        github.exchange("code", "https://app/callback").await,
         "invalid code",
     );
 
@@ -138,9 +129,7 @@ async fn providers_surface_business_errors() {
     })
     .auth(endpoint(r#"{"error":"invalid_grant","error_description":"expired code"}"#).await);
     oauth_error(
-        google
-            .exchange_code_for_profile("code", "https://app/callback")
-            .await,
+        google.exchange("code", "https://app/callback").await,
         "expired code",
     );
 
@@ -150,22 +139,14 @@ async fn providers_surface_business_errors() {
         scope: None,
     })
     .api(endpoint(r#"{"errcode":40029,"errmsg":"invalid code"}"#).await);
-    oauth_error(
-        wechat.exchange_code_for_profile("code").await,
-        "invalid code",
-    );
+    oauth_error(wechat.exchange("code").await, "invalid code");
 
     let feishu = Feishu::new(feishu::Config {
         app_id: "id".into(),
         app_secret: "secret".into(),
     })
     .api(endpoint(r#"{"code":999,"msg":"invalid app"}"#).await);
-    oauth_error(
-        feishu
-            .exchange_code_for_profile("code", "https://app/callback")
-            .await,
-        "invalid app",
-    );
+    oauth_error(feishu.exchange("code").await, "invalid app");
 
     let wecom = Wecom::new(wecom::Config {
         corp_id: "id".into(),
@@ -173,14 +154,14 @@ async fn providers_surface_business_errors() {
         corp_secret: "secret".into(),
     })
     .api(endpoint(r#"{"errcode":40014,"errmsg":"invalid corp"}"#).await);
-    oauth_error(wecom.exchange_code_for_user("code").await, "invalid corp");
+    oauth_error(wecom.exchange("code").await, "invalid corp");
 
     let dingtalk = Dingtalk::new(dingtalk::Config {
         client_id: "id".into(),
         client_secret: "secret".into(),
     })
     .api(endpoint(r#"{"code":"invalid","message":"invalid app"}"#).await);
-    oauth_error(dingtalk.exchange_code_for_user("code").await, "invalid app");
+    oauth_error(dingtalk.exchange("code").await, "invalid app");
 }
 
 #[tokio::test]
@@ -197,13 +178,13 @@ async fn providers_complete_success_flows() {
     })
     .auth(&github_endpoint)
     .api(&github_endpoint);
-    let profile = github
-        .exchange_code_for_profile("code", "https://app/callback")
+    let identity = github
+        .exchange("code", "https://app/callback")
         .await
         .unwrap();
-    assert_eq!(profile.provider, "github");
-    assert_eq!(profile.openid, "7");
-    assert_eq!(profile.email.as_deref(), Some("alice@example.com"));
+    assert_eq!(identity.provider, "github");
+    assert_eq!(identity.subject, "7");
+    assert_eq!(identity.email.as_deref(), Some("alice@example.com"));
 
     let google_endpoint = sequence(vec![
         r#"{"access_token":"google-token"}"#,
@@ -217,12 +198,12 @@ async fn providers_complete_success_flows() {
     })
     .auth(&google_endpoint)
     .userinfo(&google_endpoint);
-    let profile = google
-        .exchange_code_for_profile("code", "https://app/callback")
+    let identity = google
+        .exchange("code", "https://app/callback")
         .await
         .unwrap();
-    assert_eq!(profile.provider, "google");
-    assert_eq!(profile.openid, "google-1");
+    assert_eq!(identity.provider, "google");
+    assert_eq!(identity.subject, "google-1");
 
     let wechat_endpoint = sequence(vec![
         r#"{"access_token":"wechat-token","openid":"wx-1"}"#,
@@ -235,10 +216,10 @@ async fn providers_complete_success_flows() {
         scope: None,
     })
     .api(&wechat_endpoint);
-    let profile = wechat.exchange_code_for_profile("code").await.unwrap();
-    assert_eq!(profile.provider, "wechat");
-    assert_eq!(profile.openid, "wx-1");
-    assert_eq!(profile.unionid.as_deref(), Some("union-1"));
+    let identity = wechat.exchange("code").await.unwrap();
+    assert_eq!(identity.provider, "wechat");
+    assert_eq!(identity.subject, "wx-1");
+    assert_eq!(identity.name.as_deref(), Some("Alice"));
 
     let feishu_endpoint = sequence(vec![
         r#"{"app_access_token":"app-token"}"#,
@@ -251,12 +232,9 @@ async fn providers_complete_success_flows() {
         app_secret: "secret".into(),
     })
     .api(&feishu_endpoint);
-    let profile = feishu
-        .exchange_code_for_profile("code", "https://app/callback")
-        .await
-        .unwrap();
-    assert_eq!(profile.provider, "feishu");
-    assert_eq!(profile.openid, "fs-1");
+    let identity = feishu.exchange("code").await.unwrap();
+    assert_eq!(identity.provider, "feishu");
+    assert_eq!(identity.subject, "fs-1");
 
     let wecom_endpoint = sequence(vec![
         r#"{"access_token":"wecom-token"}"#,
@@ -269,8 +247,9 @@ async fn providers_complete_success_flows() {
         corp_secret: "secret".into(),
     })
     .api(&wecom_endpoint);
-    let value = wecom.exchange_code_for_user("code").await.unwrap();
-    assert_eq!(Wecom::identity(&value).unwrap().subject, "wecom-1");
+    let identity = wecom.exchange("code").await.unwrap();
+    assert_eq!(identity.provider, "wecom");
+    assert_eq!(identity.subject, "wecom-1");
 
     let dingtalk_endpoint = sequence(vec![
         r#"{"accessToken":"ding-token"}"#,
@@ -282,8 +261,9 @@ async fn providers_complete_success_flows() {
         client_secret: "secret".into(),
     })
     .api(&dingtalk_endpoint);
-    let value = dingtalk.exchange_code_for_user("code").await.unwrap();
-    assert_eq!(Dingtalk::identity(&value).unwrap().subject, "ding-1");
+    let identity = dingtalk.exchange("code").await.unwrap();
+    assert_eq!(identity.provider, "dingtalk");
+    assert_eq!(identity.subject, "ding-1");
 }
 
 #[tokio::test]
@@ -353,3 +333,10 @@ async fn chunked_responses_stop_at_the_byte_limit_before_end_of_stream() {
         matches!(result.unwrap(), Err(Error::OAuthError(reason)) if reason.contains("exceeds"))
     );
 }
+
+#[path = "providers/enterprise.rs"]
+mod enterprise;
+#[path = "providers/server.rs"]
+mod server;
+#[path = "providers/social.rs"]
+mod social;

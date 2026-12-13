@@ -41,6 +41,32 @@ impl Pipeline {
         Ok(targets)
     }
 
+    // 失败只沿默认边寻找可替代的路径。必经节点一旦失败，停止队列，保留原始原因。
+    pub(super) fn alternative(&self, run: &mut Run, node: &Node) -> Result<bool> {
+        let mut from = node;
+        let mut seen = BTreeSet::new();
+        while let Some(edge) = from.edges.iter().find(|e| e.route.is_none()) {
+            if !seen.insert(&from.id) {
+                break;
+            }
+            let target = &self.nodes[&edge.to];
+            if target.join == Join::Any {
+                if !self
+                    .activate(run, &from.id, vec![edge.to.clone()])
+                    .is_empty()
+                {
+                    self.arrive(run, &from.id, &edge.to, true)?;
+                }
+                return Ok(true);
+            }
+            if self.incoming(&target.id).len() != 1 {
+                break;
+            }
+            from = target;
+        }
+        Ok(false)
+    }
+
     // 先登记同一次分派的所有目标，避免排在前面的汇聚点看不到其他分支。
     pub(super) fn activate(
         &self,
@@ -171,14 +197,14 @@ impl Pipeline {
                 return Ok(());
             } else if !success {
                 if failed {
-                    run.denied = Some((id.into(), "All branches failed".into()));
+                    run.deny(id.into(), Reason::AllFailed);
                 }
                 return Ok(());
             }
         }
         let visits = run.visits.entry(id.into()).or_default();
         if node.limit.is_some_and(|limit| *visits >= limit) {
-            run.denied = Some((id.into(), "Pipeline node limit exceeded".into()));
+            run.deny(id.into(), Reason::NodeLimit);
             return Ok(());
         }
         *visits = visits.saturating_add(1);
@@ -191,7 +217,7 @@ impl Pipeline {
             return Ok(Progress::Deny { node, reason });
         }
         if let Some(current) = &run.current {
-            return Ok(self.need(current));
+            return Ok(self.request(run, &self.nodes[current]));
         }
         // 条件分支选择了旁路时，等待中的汇聚点可能已经不再有其他上游。
         if run.ready.is_empty() {
@@ -203,19 +229,20 @@ impl Pipeline {
                 .collect::<Vec<_>>();
             for id in &waiting {
                 self.schedule(run, id)?;
+                if run.denied.is_some() {
+                    break;
+                }
             }
             if let Some((node, reason)) = run.denied.clone() {
                 return Ok(Progress::Deny { node, reason });
             }
             if run.ready.is_empty() && !waiting.is_empty() {
                 let node = waiting[0].clone();
-                let reason = "Pipeline has no executable branch".to_string();
-                run.denied = Some((node.clone(), reason.clone()));
-                return Ok(Progress::Deny { node, reason });
+                return Ok(run.deny(node, Reason::NoBranch));
             }
         }
         if let Some(id) = run.ready.pop_front() {
-            let progress = self.need(&id);
+            let progress = self.request(run, &self.nodes[&id]);
             run.current = Some(id);
             return Ok(progress);
         }

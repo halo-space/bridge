@@ -11,6 +11,12 @@ pub enum Error {
     #[error("User is disabled or locked")]
     UserDisabled,
 
+    #[error("Rate limit exceeded")]
+    Limited { retry_after: Option<u64> },
+
+    #[error("Authentication locked")]
+    Locked { retry_after: Option<u64> },
+
     #[error("Invalid credentials")]
     InvalidCredentials,
 
@@ -73,6 +79,10 @@ pub enum Error {
 
     #[error("Internal error: {0}")]
     Internal(String),
+
+    /// 一个或多个节点没有接入所需依赖。每行包含节点、能力及缺失项。
+    #[error("Missing pipeline dependencies:\n{0}")]
+    Missing(String),
 
     #[error("Unsupported capability: {0}")]
     Unsupported(String),

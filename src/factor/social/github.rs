@@ -1,5 +1,7 @@
 use super::Profile;
 use crate::error::{Error, Result};
+use crate::factor::{http::Http, profile::raw};
+use crate::types::Identity;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
@@ -16,7 +18,8 @@ pub struct Github {
     config: Config,
     auth: String,
     api: String,
-    timeout: Duration,
+    http: Http,
+    raw: bool,
 }
 
 impl Github {
@@ -25,7 +28,8 @@ impl Github {
             config,
             auth: "https://github.com".into(),
             api: "https://api.github.com".into(),
-            timeout: crate::pkg::http::DEFAULT_TIMEOUT,
+            http: Http::default(),
+            raw: false,
         }
     }
 
@@ -39,8 +43,21 @@ impl Github {
         self
     }
 
+    /// 复用调用方的 HTTP 客户端和连接池。
+    pub fn client(mut self, client: reqwest::Client) -> Self {
+        self.http.client(client);
+        self
+    }
+
+    /// 仅在读取详细资料时保留用户资料响应。
+    #[must_use]
+    pub fn with_raw(mut self) -> Self {
+        self.raw = true;
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.max(Duration::from_secs(1));
+        self.http.timeout(timeout);
         self
     }
 
@@ -79,6 +96,9 @@ impl Github {
         let email = user_json["email"].as_str().map(|s| s.to_string());
         let avatar = user_json["avatar_url"].as_str().map(|s| s.to_string());
 
+        if id.trim().is_empty() {
+            return Err(Error::OAuthError("Missing github subject".into()));
+        }
         Ok(Profile {
             provider: "github".into(),
             openid: id,
@@ -88,17 +108,18 @@ impl Github {
             email,
             phone: None,
             avatar,
-            raw: Some(user_json.clone()),
+            raw: None,
         })
     }
 
-    /// 使用 authorization_code 向 GitHub 换取 access_token 并拉取用户信息返回标准化 Profile
-    pub async fn exchange_code_for_profile(
-        &self,
-        code: &str,
-        redirect_uri: &str,
-    ) -> Result<Profile> {
-        let http = crate::pkg::http::client(self.timeout)?;
+    /// 用授权码获取统一身份。需要其他资料时，改用 profile。
+    pub async fn exchange(&self, code: &str, redirect_uri: &str) -> Result<Identity> {
+        self.profile(code, redirect_uri).await.map(Identity::from)
+    }
+
+    /// 获取详细资料。通过 profile.identity() 取身份，无需再次换码。
+    pub async fn profile(&self, code: &str, redirect_uri: &str) -> Result<Profile> {
+        let http = &self.http;
 
         // 1. 换取 access_token
         let token_url = format!(
@@ -113,7 +134,7 @@ impl Github {
         ];
 
         let token_resp = http
-            .post(token_url)
+            .post(token_url)?
             .header("Accept", "application/json")
             .form(&params)
             .send()
@@ -138,7 +159,7 @@ impl Github {
 
         // 2. 拉取用户信息
         let user_resp = http
-            .get(format!("{}/user", self.api.trim_end_matches('/')))
+            .get(format!("{}/user", self.api.trim_end_matches('/')))?
             .header("Authorization", format!("Bearer {access_token}"))
             .header("User-Agent", "Halo-Bridge")
             .header("Accept", "application/json")
@@ -146,7 +167,7 @@ impl Github {
             .await
             .map_err(|e| crate::pkg::http::provider(e, "GitHub user fetch network error"))?;
 
-        let mut user_json: serde_json::Value = crate::pkg::http::json(
+        let user_json: serde_json::Value = crate::pkg::http::json(
             user_resp
                 .error_for_status()
                 .map_err(|e| crate::pkg::http::provider(e, "GitHub user HTTP error"))?,
@@ -154,10 +175,11 @@ impl Github {
         )
         .await?;
 
-        // 若用户公开邮箱为空，尝试拉取 primary 邮箱
-        if user_json["email"].is_null()
+        let mut profile = Self::parse(&user_json)?;
+        // 备用邮箱只补充标准字段，不改写用户资料原文。
+        if profile.email.is_none()
             && let Ok(emails_resp) = http
-                .get(format!("{}/user/emails", self.api.trim_end_matches('/')))
+                .get(format!("{}/user/emails", self.api.trim_end_matches('/')))?
                 .header("Authorization", format!("Bearer {access_token}"))
                 .header("User-Agent", "Halo-Bridge")
                 .header("Accept", "application/json")
@@ -174,10 +196,11 @@ impl Github {
                 .and_then(|e| e["email"].as_str())
                 .or_else(|| arr.first().and_then(|e| e["email"].as_str()));
             if let Some(em) = primary_email {
-                user_json["email"] = serde_json::json!(em);
+                profile.email = Some(em.to_owned());
             }
         }
 
-        Self::parse(&user_json)
+        profile.raw = self.raw.then(|| raw(user_json));
+        Ok(profile)
     }
 }

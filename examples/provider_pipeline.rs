@@ -1,8 +1,11 @@
-//! 本地模拟 GitHub 的两个 HTTP 接口，实际调用 SDK 的授权码交换与资料读取。
+//! 用本机模拟的 GitHub 接口获取身份，再用应用选择的主体签发 Token。
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use halo::bridge::{
     Context, Error, Event, Identity, Node, Output, Pipeline, Progress, Result, Runner, State,
     factor::social::{Github, github},
+    token::Token,
 };
+use rand_core::{OsRng, RngCore};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -24,11 +27,7 @@ impl Runner for Login {
         State::check(&self.state, state)?;
         let code = input["code"].as_str().ok_or(Error::InvalidCode)?;
         // 回调地址来自服务端配置。用户资料由 GitHub 接口返回。
-        let profile = self
-            .provider
-            .exchange_code_for_profile(code, CALLBACK)
-            .await?;
-        let identity: Identity = profile.into();
+        let identity = self.provider.exchange(code, CALLBACK).await?;
         Ok(Output::Pass {
             routes: vec![],
             data: json!({"subject":identity.subject}),
@@ -84,7 +83,25 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .ok_or(Error::InvalidCredentials)?;
     assert_eq!(identity.subject, "7");
     assert!(!serde_json::to_string(&run)?.contains("example-token"));
-    println!("GitHub 身份校验完成");
+    // 应用已经决定该身份对应 user-10001。保留本次登录的来源，原始 GitHub ID 仍留在流程中。
+    let application = Identity::new(&identity.provider, "user-10001");
+
+    // 示例每次运行生成临时密钥。实际应用从自己的密钥管理系统加载签名密钥。
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    let token =
+        Token::new(BASE64_URL_SAFE_NO_PAD.encode(bytes), "halo", 900, 86_400).with_provider();
+
+    // 先签发应用令牌，再用预期的应用 ID 校验。不要打印令牌内容。
+    let (access, refresh) = token.issue_identity("halo-console", &application, None)?;
+    let claims = token.verify_access("halo-console", &access)?;
+    assert_eq!(claims.sub, "user-10001");
+    assert_eq!(claims.provider.as_deref(), Some("github"));
+    let saved = token.verify_refresh("halo-console", &refresh)?;
+    assert_eq!(saved.sub, claims.sub);
+    assert_eq!(saved.provider, claims.provider);
+    assert_eq!(identity.subject, "7");
+    println!("GitHub 身份校验完成，应用令牌已保留本次登录的来源");
     Ok(())
 }
 

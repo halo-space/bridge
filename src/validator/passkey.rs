@@ -1,8 +1,10 @@
+#[cfg(feature = "passkey")]
 use crate::error::{Error, Result};
 
 /// Passkey 注册或认证状态的默认最大序列化大小。
 pub(crate) const DEFAULT_STATE_LIMIT: usize = 256 * 1024;
 
+#[cfg(feature = "passkey")]
 pub(crate) fn state(value: String, limit: usize) -> Result<String> {
     if value.len() > limit {
         return Err(Error::WebAuthnError(
@@ -12,6 +14,7 @@ pub(crate) fn state(value: String, limit: usize) -> Result<String> {
     Ok(value)
 }
 
+#[cfg(feature = "passkey")]
 #[cfg(test)]
 mod tests {
     use super::*;

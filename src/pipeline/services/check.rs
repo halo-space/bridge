@@ -1,17 +1,20 @@
 use super::*;
+
 use crate::risk::{RiskContext, RiskDecision, UserHistory};
 
-impl<S, U, F, P, E, D, L> Services<S, U, F, P, E, D, L>
-where
-    S: Secrets,
-    U: Users,
-    F: Factors,
-    P: Passkeys,
-    E: Events,
-    D: Devices,
-    L: Limits,
-{
-    pub(super) async fn check(&self, node: &Node, context: &Context, kind: &str) -> Result<Output> {
+impl Options {
+    pub(super) async fn check(&self, node: &Node, context: &Context) -> Result<Output> {
+        let Kind::Check(kind) = &node.kind else {
+            return Err(Error::Unsupported(node.id.clone()));
+        };
+        if kind == "deny" {
+            return Ok(Output::Deny {
+                reason: Reason::Blocked,
+                route: None,
+                data: Value::Null,
+                at: crate::pkg::time::now(),
+            });
+        }
         if kind == "risk" || kind == "risk.score" {
             let engine = self
                 .risk
@@ -24,7 +27,19 @@ where
             let routes = match assessment.decision {
                 RiskDecision::Allow => vec!["allow".into()],
                 RiskDecision::RequireMfa => vec!["mfa".into()],
-                RiskDecision::Block => vec!["block".into()],
+                RiskDecision::Block => {
+                    return Ok(Output::Deny {
+                        reason: Reason::Blocked,
+                        route: node
+                            .edges
+                            .iter()
+                            .any(|edge| edge.route.as_deref() == Some("block"))
+                            .then(|| "block".into()),
+                        data: serde_json::to_value(&assessment)
+                            .map_err(|e| Error::Internal(e.to_string()))?,
+                        at: crate::pkg::time::now(),
+                    });
+                }
             };
             return Ok(Output::Pass {
                 routes,
@@ -39,7 +54,7 @@ where
                 pass(Value::Null)
             } else {
                 Output::Fail {
-                    reason: "Missing authenticated identity".into(),
+                    reason: Reason::MissingIdentity,
                     retry: false,
                 }
             });
@@ -57,7 +72,7 @@ where
                         || v.as_str().is_some_and(|s| s.trim().is_empty())
                 }) {
                     return Ok(Output::Fail {
-                        reason: format!("Missing field: {field}"),
+                        reason: Reason::MissingField(field.clone()),
                         retry: false,
                     });
                 }

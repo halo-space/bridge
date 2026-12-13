@@ -4,11 +4,11 @@ Bridge 是一个面向企业登录认证的 Rust 能力库。它提供密码、�
 
 完整使用方式见 [USAGE.md](https://github.com/halo-space/bridge/blob/main/USAGE.md)。
 
-**升级到 0.5.0** 时需要调整部分公共 API。身份源配置使用所在模块的 `Config`，例如 `github::Config`。`Card.fields` 和 `Code::code()` 保持原名。先按[迁移说明](https://github.com/halo-space/bridge/blob/main/USAGE.md#升级到-050)更新调用代码，再处理仍在进行的登录。旧流程与新配置校验值不匹配时，需要重新开始登录。
+**升级到 0.6.0** 前，请先查看[迁移说明](https://github.com/halo-space/bridge/blob/main/USAGE.md#升级到-060)。本次更改涉及 `Services` 的依赖注入、限流与失败结果、TOTP 绑定、Token 来源和第三方登录接口。旧流程请在原版本完成，或让用户重新发起登录。
 
 ```toml
 [dependencies]
-halo = { package = "halo-bridge", version = "0.5" }
+halo = { package = "halo-bridge", version = "0.6" }
 ```
 
 默认启用 `full` feature。只需要核心 Pipeline、类型和算法时，可以使用 `default-features = false`；邮件、短信、社交、企业、Passkey 和外部 OIDC Provider 能力分别由 `mail`、`sms`、`social`、`enterprise`、`passkey`、`oidc` feature 控制。
@@ -18,6 +18,18 @@ use halo::bridge::{Context, Node, Pipeline};
 ```
 
 Bridge 只负责身份认证和协议能力。业务用户、角色、权限、应用 Session、组织目录和具体数据库由调用方负责。
+
+## 读懂登录结果
+
+- 登录流程返回 `Done` 后，先确认 `run.context.identity` 和应用要求的验证步骤。单独发送短信也可以执行完毕。
+- 签发应用 Token 时，由应用选定 `sub`。需要区分 GitHub、微信等登录来源时，调用 `Token::with_provider()`，验签后读取 `claims.provider`。详见[签发和刷新示例](USAGE.md#101-token)。
+- `AuthResult` 记录身份、认证方式和时间。短信验证码返回 `Method::Sms`，邮箱验证码返回 `Method::Email`。手机号或邮箱加密码都返回 `Method::Password`。
+- Pipeline 决定验证顺序。用户可以输入账号和 TOTP 直接登录，也可以在密码验证后只提交动态码。短信验证码输错后，按 `Need.fields` 重新提交缺少的字段。
+- TOTP 的算法、位数和周期随用户绑定保存。`Services::totp` 单独设置服务端允许的时间偏差。见[绑定与登录示例](examples/totp.rs)。
+- 密码被锁定时，`Any` 可以改用短信等备用方式。若流程要求密码必须通过，当前登录会停止。只有调用方能决定是否锁定整个账号。
+- 收到 `Progress::Retry` 时，匹配 `Reason::Limited { retry_after }` 可读取等待秒数。密码错误和验证码错误分别是 `InvalidCredentials` 和 `InvalidCode`。
+- 风险判断为 `Block` 时，即使失败审计写入成功，流程仍返回 `Deny`。普通验证失败可以尝试已配置的 `Any` 备用方式。
+- 通知结果用 `sent` 和 `simulated` 区分已提交、模拟和跳过。供应商是否最终送达要看回执。
 
 ## 目录
 
@@ -71,9 +83,17 @@ src/
 
 `state`、`nonce` 和 PKCE 是 OAuth/OIDC 登录过程中防伪造和防重复使用的参数，放在 `factor/oidc`，不属于普通验证码模块。
 
-Bridge 不保存业务用户，也不执行账号绑定。Provider 只把第三方已认证资料转换为统一的 `Identity`。
+模块路径说明职责。例如，`validator::issuer::Captcha` 生成验证码，`validator::verifier::Captcha` 校验验证码。
 
-代码中的名称按所在模块理解即可：`validator::issuer` 是“生成”，`validator::sender` 是“发送”，`validator::verifier` 是“检查”。同名能力通过模块路径区分，例如生成验证码和检查验证码是两个不同的 `Captcha`。
+### 第三方登录
+
+GitHub、Google、微信、飞书、企业微信、钉钉和外部 OIDC 都可以直接取得 `Identity`。应用负责保存业务用户和绑定账号。
+
+- 只需要身份时用 `exchange()`。还需要头像等资料时改用 `profile()`，然后调用 `profile.identity()`，同一个授权码只用一次。
+- 默认不保留用户资料原文。按需开启 `with_raw()`。不要把整份资料写入 Pipeline 或日志。
+- 启动时创建身份源并复用，或通过 `client()` 传入应用的 HTTP 客户端。外部 OIDC 可用 `authorize_url_with()` 和 `exchange_with()` 共享应用保存的配置和公钥。
+
+参阅[使用手册](USAGE.md#72-第三方登录)和[本地 GitHub 登录示例](examples/provider_pipeline.rs)。
 
 ## 能力状态
 
@@ -125,7 +145,9 @@ pub trait Limits { /* 发送、验证频控和失败锁定 */ }
 
 `Services` 提供一组可选的内置节点。调用方可以用自己的 `Runner` 实现任一登录方式，也可以通过 `Fallback` 只替换部分节点。
 
-`Services::new(...)` 默认使用不限制的 `Noop`。需要频控时，调用方通过 `.limits(store)` 注入自己的 `Limits` 实现；节点 `args` 中同时配置 `limit` 和 `window` 后才会启用限制，例如 `{"limit": 5, "window": 60, "lock": 900}`。短信、邮件和验证码的发送节点会先调用 `allow`，密码、验证码和 TOTP 的校验节点在成功后调用 `reset`，认证被拒绝后调用 `count`。存储或网络故障不会增加用户的失败次数。`allow` 负责当前节点的执行窗口，`count` 和 `reset` 负责连续认证失败与锁定。key、计数、锁定时间和业务命名空间都由调用方存储实现负责。
+仅密码登录时，`Services::new().users(users)` 即可，关闭默认 feature 也能运行。自定义密码算法通过 `.codecs(codecs)` 接入。发送短信只需开启 `sms` 并注入 `.sms(sender)` 和验证码存储，邮件可以独立配置。详见[可运行的密码登录示例](examples/services.rs)和[依赖对照表](USAGE.md#按节点选择依赖)。
+
+带有限流规则的内置节点必须接入有效的 `Limits`。缺少依赖或传入 `Noop` 时，`cards.run` 会报告相关节点，运行时也会拒绝执行。调用方通过 `.limits(store)` 注入 `Limits`，在节点 `args` 中配置 `limit` 和 `window`，按需添加 `lock`。`allow` 在执行前检查频率和已有锁定，`count` 在凭证校验失败后统计次数，`reset` 在该方式验证成功后清零。存储和网络故障不计入用户失败次数。详见[限流、认证方式锁定和账号锁定](USAGE.md#11-注入频控和锁定)。
 
 页面配置使用固定能力码；自定义能力使用 `custom.*` 命名空间，例如 `custom.card`，并且必须先注册后才能被页面引用。
 
@@ -151,7 +173,7 @@ pub trait Limits { /* 发送、验证频控和失败锁定 */ }
 | --- | --- | --- | --- |
 | 图形、滑块、旋转、点选验证码 | 一张图片或一个操作题 | 生成题目并检查答案 | 通过后继续当前登录流程 |
 | 短信或邮箱验证码 | 手机或邮箱收到的数字 | 生成数字、交给发送通道、检查用户输入 | 验证码只能使用一次，过期后失效 |
-| TOTP 动态码 | 身份验证器 App 显示的 6 位数字 | 根据调用方提供的密钥检查动态码 | 不保存动态码本身 |
+| TOTP 动态码 | 身份验证器显示的数字，默认 6 位 | 按用户绑定的密钥和参数校验 | 调用方加密保存密钥，保留绑定参数 |
 | Passkey 浏览器验证请求 | 浏览器弹出的生物识别或设备确认 | 发起 WebAuthn 请求并检查浏览器返回值 | 调用方保存凭证和计数器 |
 | Magic Link | 邮件中的一次性链接 | 生成链接、检查签名和有效期 | 使用后立即失效 |
 
@@ -179,9 +201,10 @@ OIDC 相关代码位于 `factor/oidc`：
 
 服务端 `Discovery` 只声明当前实现的 Authorization Code、PKCE、JWKS 和撤销能力，PKCE 只接受 `S256`。外部 Provider 使用 `factor::oidc::Config` 和 `factor::oidc::Provider`；调用方保存 state、nonce、PKCE verifier，并在回调时把验证后的 `Identity` 交给自己的账号绑定或登录流程。
 
-## Pipeline 示例
+## 运行示例
 
 ```bash
+cargo run --example totp
 cargo run --example pipeline_linear
 cargo run --example pipeline_graph
 cargo run --example pipeline_runner
@@ -190,6 +213,7 @@ cargo run --example provider_pipeline
 cargo run --example sender_custom
 ```
 
+- `totp` 演示自定义绑定参数、扫码后的首次确认和后续动态码校验
 - `pipeline_linear`：手机号加滑块和短信验证码、密码加 TOTP
 - `pipeline_graph`：风险分支、All 汇聚、Any 汇聚
 - `pipeline_runner`：分别检查账号密码通过和拒绝的结果

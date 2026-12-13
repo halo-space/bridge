@@ -1,7 +1,6 @@
 use crate::error::{Error, Result};
 use crate::store::{Secrets, Users};
-use crate::types::User;
-use crate::types::{AuthResult, Level, Method};
+use crate::types::{AuthResult, Method, User};
 use crate::validator::issuer::Code;
 use crate::validator::verifier::passcode::Passcode;
 
@@ -16,10 +15,10 @@ impl Sms {
         code: &str,
     ) -> Result<AuthResult> {
         let user = Self::authenticate(user_store, kv, phone, code).await?;
-        Ok(AuthResult::new(user.identity(), Method::Code, Level::First))
+        Ok(AuthResult::new(user.identity(), Method::Sms))
     }
 
-    pub const SCENE: &'static str = "login_sms";
+    pub const SCENE: &'static str = crate::validator::issuer::Scene::SMS;
 
     pub async fn authenticate<U: Users, K: Secrets>(
         user_store: &U,

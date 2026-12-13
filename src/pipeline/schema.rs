@@ -13,6 +13,22 @@ impl Cards {
             } else {
                 (json!({"const":false}), Value::Bool(false))
             };
+            let mut edges = json!({
+                "type":"array",
+                "items":{
+                    "type":"object",
+                    "properties":{
+                        "route":{"type":["string","null"]},
+                        "to":{"type":"string","minLength":1}
+                    },
+                    "required":["to"],
+                    "additionalProperties":false
+                }
+            });
+            if *op == Op::Input {
+                edges["maxItems"] = json!(1);
+                edges["items"]["properties"]["route"] = json!({"type":"null"});
+            }
             let values = cards
                 .iter()
                 .map(|(code, card)| {
@@ -32,18 +48,7 @@ impl Cards {
                             "type": { "const": op_name(*op) },
                             "code": { "const": code },
                             "args": args,
-                            "edges": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "route": { "type": ["string", "null"] },
-                                        "to": { "type": "string", "minLength": 1 }
-                                    },
-                                    "required": ["to"],
-                                    "additionalProperties": false
-                                }
-                            },
+                            "edges": edges,
                             "join": { "enum": ["all", "any"] },
                             "limit": { "type": "integer", "minimum": 1 },
                             "once": once,

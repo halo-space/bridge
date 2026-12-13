@@ -1,10 +1,9 @@
 use super::contract::validate_input;
-use super::model::check_value;
+use super::payload::merge_data;
 use super::run::clean;
 use super::*;
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
 
@@ -113,6 +112,7 @@ impl Pipeline {
             steps: 0,
             expires_at: None,
             denied: None,
+            pending_denial: None,
             submitted: BTreeSet::new(),
             payloads: BTreeMap::new(),
             pipeline_version: self.config_version,
@@ -142,8 +142,7 @@ impl Pipeline {
             && run.denied.is_none()
             && let Some(id) = run.current.take()
         {
-            run.denied = Some((id, "Pipeline step limit exceeded".into()));
-            run.clear();
+            return Ok(Some(run.deny(id, Reason::StepLimit)));
         }
         Ok(run.denied.as_ref().map(|(node, reason)| Progress::Deny {
             node: node.clone(),
@@ -151,10 +150,7 @@ impl Pipeline {
         }))
     }
 
-    pub(super) fn apply(&self, run: &mut Run, event: Event) -> Result<Progress> {
-        if let Event::Input { data, .. } | Event::Pass { data, .. } = &event {
-            check_value(data, 0)?;
-        }
+    pub(super) fn apply(&self, run: &mut Run, mut event: Event) -> Result<Progress> {
         if let Some(progress) = self.stopped(run)? {
             return Ok(progress);
         }
@@ -165,6 +161,9 @@ impl Pipeline {
             .nodes
             .get(&current)
             .ok_or_else(|| Error::Internal(format!("Pipeline node not found: {current}")))?;
+        if let Event::Input { data, .. } | Event::Pass { data, .. } = &mut event {
+            self.check_data(node, data)?;
+        }
         match event {
             Event::Input {
                 node: event_node,
@@ -177,14 +176,19 @@ impl Pipeline {
                         "Pipeline node does not accept input: {current}"
                     )));
                 }
-                validate_input(&node.input, &data)?;
+                let merged = merge_data(run.payloads.get(&current).cloned(), data.clone());
+                if matches!(node.kind, Kind::Verify(_)) && data.is_object() {
+                    validate_input(&node.input, &merged)?;
+                } else {
+                    validate_input(&node.input, &data)?;
+                }
                 let targets = if matches!(node.kind, Kind::Input) {
                     self.targets(node, &[])?
                 } else {
                     Vec::new()
                 };
                 run.steps += 1;
-                run.protect(&node.input, &data);
+                run.protect_input(node, &data);
                 run.context.data.insert(current.clone(), data.clone());
 
                 run.context.evidence.push(Evidence {
@@ -192,9 +196,7 @@ impl Pipeline {
                     at,
                     data: clean(data.clone(), &run.sensitive),
                 });
-                let inherited = run.payloads.remove(&current);
-                run.payloads
-                    .insert(current.clone(), merge_data(inherited, data));
+                run.payloads.insert(current.clone(), merged);
                 if matches!(node.kind, Kind::Verify(_)) {
                     run.submitted.insert(current.clone());
                     return Ok(self.need(&current));
@@ -203,18 +205,10 @@ impl Pipeline {
                 run.current = None;
                 let targets = self.activate(run, &current, targets);
                 for target in targets {
-                    let mut payload = run.payloads[&current].clone();
-                    let next = &self.nodes[&target];
-                    if matches!(next.kind, Kind::Verify(_)) {
-                        project(next, &mut payload);
-                        run.protect(&next.input, &payload);
-                        if validate_input(&next.input, &payload).is_ok() {
-                            run.submitted.insert(target.clone());
-                        }
+                    let payload = run.payloads[&current].clone();
+                    if !self.deliver(run, &current, &target, payload, true)? {
+                        break;
                     }
-                    run.payloads.insert(target.clone(), payload.clone());
-                    run.context.data.insert(target.clone(), payload);
-                    self.arrive(run, &current, &target, false)?;
                 }
                 run.clear_completed(None);
                 self.advance(run)
@@ -235,12 +229,7 @@ impl Pipeline {
                         if existing.provider != identity.provider
                             || existing.subject != identity.subject
                         {
-                            run.denied = Some((current.clone(), "Identity mismatch".into()));
-                            run.current = None;
-                            return Ok(Progress::Deny {
-                                node: current,
-                                reason: "Identity mismatch".into(),
-                            });
+                            return Ok(run.deny(current, Reason::IdentityMismatch));
                         }
                     } else {
                         run.context.identity = Some(identity);
@@ -272,21 +261,32 @@ impl Pipeline {
                 run.current = None;
                 let targets = self.activate(run, &current, targets);
                 for target in targets {
-                    let inherited = run
-                        .payloads
-                        .get(&current)
-                        .cloned()
-                        .map(|value| clean(value, &run.sensitive));
-                    let mut payload = merge_data(inherited, data.clone());
-                    let next = &self.nodes[&target];
-                    project(next, &mut payload);
-                    run.protect(&next.input, &payload);
-                    run.payloads.insert(target.clone(), payload.clone());
-                    run.context.data.insert(target.clone(), payload);
-                    self.arrive(run, &current, &target, false)?;
+                    // 输入后的空检查可以把待验证的凭证直接交给校验节点。
+                    let passthrough = matches!(node.kind, Kind::Check(_))
+                        && data.is_null()
+                        && run.arrived.get(&current).is_some_and(|parents| {
+                            parents
+                                .iter()
+                                .any(|id| matches!(self.nodes[id].kind, Kind::Input))
+                        })
+                        && matches!(self.nodes[&target].kind, Kind::Verify(_));
+                    let inherited = run.payloads.get(&current).cloned().map(|value| {
+                        if passthrough {
+                            value
+                        } else {
+                            clean(value, &run.sensitive)
+                        }
+                    });
+                    let payload = merge_data(inherited, data.clone());
+                    if !self.deliver(run, &current, &target, payload, passthrough)? {
+                        break;
+                    }
                 }
                 let preserve = matches!(node.kind, Kind::Issue(_)).then_some(current.as_str());
                 run.clear_completed(preserve);
+                if let Some((node, reason)) = run.pending_denial.take() {
+                    return Ok(run.deny(node, reason));
+                }
                 self.advance(run)
             }
             Event::Fail {
@@ -300,21 +300,28 @@ impl Pipeline {
                 if retry {
                     if matches!(node.kind, Kind::Verify(_)) {
                         run.context.data.remove(&current);
-                        run.payloads.remove(&current);
+                        if let Some(data) = run.payloads.remove(&current) {
+                            let remaining = clean(data, &run.sensitive);
+                            if remaining.as_object().is_some_and(|o| !o.is_empty()) {
+                                run.payloads.insert(current.clone(), remaining);
+                            }
+                        }
                         run.clear_completed(None);
                     }
-                    let visits = run.visits.entry(current.clone()).or_default();
-                    *visits = visits.saturating_add(1);
-                    if let Some(limit) = node.limit
-                        && *visits > limit.max(1)
-                    {
-                        run.denied = Some((current.clone(), "Pipeline node limit exceeded".into()));
-                        run.current = None;
-                        return Ok(Progress::Deny {
+                    // 等待限流仅占用全局步数，不消耗认证重试和节点访问次数。
+                    if matches!(reason, Reason::Limited { .. }) {
+                        return Ok(Progress::Retry {
                             node: current,
-                            reason: "Pipeline node limit exceeded".into(),
+                            reason,
                         });
                     }
+                    let visits = run.visits.entry(current.clone()).or_default();
+                    if node.limit.is_some_and(|limit| *visits >= limit) {
+                        return Ok(run.deny(current, Reason::NodeLimit));
+                    }
+                    *visits = visits.saturating_add(1);
+                    let attempts = run.attempts.entry(current.clone()).or_default();
+                    *attempts = attempts.saturating_add(1);
                     return Ok(Progress::Retry {
                         node: current,
                         reason,
@@ -325,24 +332,13 @@ impl Pipeline {
                 run.payloads.remove(&current);
                 run.completed.insert(current.clone());
                 run.current = None;
-                let targets = node
-                    .edges
-                    .iter()
-                    .filter(|e| e.route.is_none())
-                    .map(|e| e.to.clone())
-                    .collect::<Vec<_>>();
-                if targets.is_empty() {
-                    run.denied = Some((current.clone(), reason.clone()));
-                    return Ok(Progress::Deny {
-                        node: current,
-                        reason,
-                    });
-                }
-                let targets = self.activate(run, &current, targets);
-                for target in targets {
-                    self.arrive(run, &current, &target, true)?;
-                }
                 run.clear_completed(None);
+                if run.pending_denial.is_some()
+                    || !self.alternative(run, node)?
+                    || run.denied.is_some()
+                {
+                    return Ok(run.deny(current, reason));
+                }
                 self.advance(run)
             }
         }
@@ -393,25 +389,5 @@ impl Pipeline {
                 "Pipeline node mismatch: expected {expected}, got {actual}"
             )))
         }
-    }
-}
-
-fn merge_data(previous: Option<Value>, current: Value) -> Value {
-    match (previous, current) {
-        (Some(Value::Object(mut previous)), Value::Object(current)) => {
-            previous.extend(current);
-            Value::Object(previous)
-        }
-        (_, current) => current,
-    }
-}
-
-// 保留声明过的校验输入。调用方直接提交的多余字段仍由 validate_input 拒绝。
-fn project(node: &Node, payload: &mut Value) {
-    if matches!(node.kind, Kind::Verify(_))
-        && !node.input.is_empty()
-        && let Some(values) = payload.as_object_mut()
-    {
-        values.retain(|key, _| node.input.contains_key(key));
     }
 }

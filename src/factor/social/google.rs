@@ -1,5 +1,7 @@
 use super::Profile;
 use crate::error::{Error, Result};
+use crate::factor::{http::Http, profile::raw};
+use crate::types::Identity;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
@@ -17,7 +19,8 @@ pub struct Google {
     auth: String,
     authorize: String,
     userinfo: String,
-    timeout: Duration,
+    http: Http,
+    raw: bool,
 }
 
 impl Google {
@@ -27,7 +30,8 @@ impl Google {
             auth: "https://oauth2.googleapis.com".into(),
             authorize: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             userinfo: "https://openidconnect.googleapis.com/v1/userinfo".into(),
-            timeout: crate::pkg::http::DEFAULT_TIMEOUT,
+            http: Http::default(),
+            raw: false,
         }
     }
 
@@ -46,8 +50,21 @@ impl Google {
         self
     }
 
+    /// 复用调用方的 HTTP 客户端和连接池。
+    pub fn client(mut self, client: reqwest::Client) -> Self {
+        self.http.client(client);
+        self
+    }
+
+    /// 仅在读取详细资料时保留用户资料响应。
+    #[must_use]
+    pub fn with_raw(mut self) -> Self {
+        self.raw = true;
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.max(Duration::from_secs(1));
+        self.http.timeout(timeout);
         self
     }
 
@@ -82,6 +99,9 @@ impl Google {
         let email = user_json["email"].as_str().map(|s| s.to_string());
         let avatar = user_json["picture"].as_str().map(|s| s.to_string());
 
+        if sub.trim().is_empty() {
+            return Err(Error::OAuthError("Missing google subject".into()));
+        }
         Ok(Profile {
             provider: "google".into(),
             openid: sub,
@@ -91,19 +111,20 @@ impl Google {
             email,
             phone: None,
             avatar,
-            raw: Some(user_json.clone()),
+            raw: None,
         })
     }
 
-    /// 使用 authorization_code 换取 access_token 并读取 Google userinfo。
-    pub async fn exchange_code_for_profile(
-        &self,
-        code: &str,
-        redirect_uri: &str,
-    ) -> Result<Profile> {
-        let http = crate::pkg::http::client(self.timeout)?;
+    /// 用授权码获取统一身份。需要其他资料时，改用 profile。
+    pub async fn exchange(&self, code: &str, redirect_uri: &str) -> Result<Identity> {
+        self.profile(code, redirect_uri).await.map(Identity::from)
+    }
+
+    /// 获取详细资料。通过 profile.identity() 取身份，无需再次换码。
+    pub async fn profile(&self, code: &str, redirect_uri: &str) -> Result<Profile> {
+        let http = &self.http;
         let token_resp = http
-            .post(format!("{}/token", self.auth.trim_end_matches('/')))
+            .post(format!("{}/token", self.auth.trim_end_matches('/')))?
             .form(&[
                 ("client_id", self.config.client_id.as_str()),
                 ("client_secret", self.config.client_secret.as_str()),
@@ -135,7 +156,7 @@ impl Google {
             })?;
 
         let user_resp = http
-            .get(&self.userinfo)
+            .get(&self.userinfo)?
             .bearer_auth(access_token)
             .send()
             .await
@@ -147,6 +168,8 @@ impl Google {
             "Google userinfo",
         )
         .await?;
-        Self::parse(&user_json)
+        let mut profile = Self::parse(&user_json)?;
+        profile.raw = self.raw.then(|| raw(user_json));
+        Ok(profile)
     }
 }

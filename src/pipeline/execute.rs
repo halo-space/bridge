@@ -1,5 +1,5 @@
 use super::contract::{validate_input, validate_output};
-use super::{Context, Effects, Event, Kind, Node, Output, Pipeline, Progress, Run, Runner};
+use super::{Context, Effects, Event, Kind, Node, Output, Pipeline, Progress, Reason, Run, Runner};
 use crate::error::{Error, Result};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -18,83 +18,112 @@ impl Pipeline {
     /// 两种执行入口共用校验、计数、超时和错误分类，只有副作用的提交方式不同。
     pub(super) async fn invoke<R: Runner>(
         &self,
-        run: &mut Run,
+        run: &Run,
         node: &Node,
         runner: &R,
-    ) -> Result<Event> {
-        if !runner.supports(node) {
-            return Err(Error::Unsupported(node.id.clone()));
-        }
+    ) -> Result<Output> {
+        runner.validate(node)?;
         let id = &node.id;
         let payload = run.payloads.get(id);
         if matches!(node.kind, Kind::Verify(_)) {
             validate_input(&node.input, payload.unwrap_or(&Value::Null))?;
         }
-        let context: Context =
+        let mut context: Context =
             run.context
                 .view(id, payload, self.evidence(run, id), &run.sensitive);
-        let attempts = run.attempts.entry(id.clone()).or_default();
-        *attempts = attempts.saturating_add(1);
-        let can_retry = *attempts <= node.retries;
+        // 由引擎标记拒绝后的副作用，不能由用户输入伪造。
+        context.meta.remove("pipeline.denied");
+        if run.pending_denial.is_some() {
+            context
+                .meta
+                .insert("pipeline.denied".into(), Value::Bool(true));
+        }
+        let attempts = run.attempts.get(id).copied().unwrap_or_default();
+        let can_retry = attempts < node.retries;
         let started = Instant::now();
-        let output = match runner.run(node, &context).await {
-            Err(error) if retryable(&error) => Output::Fail {
-                reason: error.to_string(),
+        let mut output = match runner.run(node, &context).await {
+            Err(error) if retryable(&error) && can_retry => Output::Fail {
+                reason: Reason::Unavailable,
                 retry: true,
             },
             Err(error) => return Err(error),
+            // 锁定、限流和全局拒绝的含义由策略决定，不能被超时或重试额度覆盖。
+            Ok(Output::Fail { reason, .. })
+                if matches!(reason, Reason::Limited { .. } | Reason::Locked { .. }) =>
+            {
+                let retry = matches!(reason, Reason::Limited { .. });
+                return Ok(Output::Fail { reason, retry });
+            }
+            Ok(denial @ Output::Deny { .. }) => denial,
             Ok(_)
                 if node
                     .timeout
                     .is_some_and(|limit| started.elapsed() > Duration::from_secs(limit)) =>
             {
                 Output::Fail {
-                    reason: "Pipeline node timeout".into(),
+                    reason: Reason::Timeout,
                     retry: true,
                 }
             }
             Ok(value) => value,
         };
-        // 手动 execute 允许 Runner 收集输入，但输入节点不能签发身份或指定路由。
-        if matches!(node.kind, Kind::Input)
-            && let Output::Pass {
+        if let Output::Fail { retry, .. } = &mut output {
+            *retry &= can_retry;
+        }
+        if !matches!(node.kind, Kind::Input) {
+            validate_output(node, &output)?;
+        }
+        Ok(output)
+    }
+
+    pub(super) fn commit(&self, run: &mut Run, node: &Node, output: Output) -> Result<Progress> {
+        let id = node.id.clone();
+        let event = match output {
+            Output::Deny {
+                reason,
+                route,
+                data,
+                at,
+            } => {
+                if !matches!(node.kind, Kind::Check(_)) {
+                    return Err(Error::Internal(
+                        "Only check nodes may deny the entire pipeline".into(),
+                    ));
+                }
+                return self.reject(run, node, reason, route, data, at);
+            }
+            Output::Pass {
                 data,
                 routes,
                 identity,
                 at,
-            } = output
-        {
-            if !routes.is_empty() || identity.is_some() {
-                return Err(Error::AuthFailed(
-                    "Pipeline input cannot provide routes or identity".into(),
-                ));
+            } if matches!(node.kind, Kind::Input) => {
+                if !routes.is_empty() || identity.is_some() {
+                    return Err(Error::AuthFailed(
+                        "Pipeline input cannot provide routes or identity".into(),
+                    ));
+                }
+                Event::Input { node: id, data, at }
             }
-            return Ok(Event::Input {
-                node: id.clone(),
-                data,
-                at,
-            });
-        }
-        validate_output(node, &output)?;
-        Ok(match output {
             Output::Pass {
                 routes,
                 data,
                 identity,
                 at,
             } => Event::Pass {
-                node: id.clone(),
+                node: id,
                 routes,
                 data,
                 identity,
                 at,
             },
             Output::Fail { reason, retry } => Event::Fail {
-                node: id.clone(),
+                node: id,
                 reason,
-                retry: retry && can_retry,
+                retry,
             },
-        })
+        };
+        self.apply(run, event)
     }
 
     /// 执行一个节点。单次副作用在当前 Run 内复用。
@@ -108,8 +137,8 @@ impl Pipeline {
         {
             return self.replay(run, node, effect);
         }
-        let event = self.invoke(run, node, runner).await?;
-        self.apply(run, event)
+        let output = self.invoke(run, node, runner).await?;
+        self.commit(run, node, output)
     }
 
     /// 开始前已取消或超过截止时间时返回 Retry。已提交的结果始终如实返回。
@@ -128,7 +157,7 @@ impl Pipeline {
         if cancelled() || Instant::now() >= deadline {
             return Ok(Progress::Retry {
                 node: node.id.clone(),
-                reason: "Pipeline execution boundary reached".into(),
+                reason: Reason::Interrupted,
             });
         }
         self.execute(run, runner).await
@@ -150,7 +179,7 @@ impl Pipeline {
             if matches!(node.kind, Kind::Input)
                 || (matches!(node.kind, Kind::Verify(_)) && !run.submitted.contains(&node.id))
             {
-                return Ok(self.need(&node.id));
+                return Ok(self.request(run, node));
             }
             let progress = step(run).await?;
             if !matches!(progress, Progress::Need { .. }) {

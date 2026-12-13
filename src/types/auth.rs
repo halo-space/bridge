@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Method {
     Password,
-    Code,
+    Sms,
+    Email,
     Totp,
     Passkey,
     Social,
@@ -12,26 +13,19 @@ pub enum Method {
     Magic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Level {
-    First,
-    Second,
-}
-
+/// 一次认证成功的结果。验证顺序由调用方的 Pipeline 决定。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthResult {
     pub identity: super::Identity,
     pub method: Method,
-    pub level: Level,
     pub at: i64,
 }
 
 impl AuthResult {
-    pub fn new(identity: super::Identity, method: Method, level: Level) -> Self {
+    pub fn new(identity: super::Identity, method: Method) -> Self {
         Self {
             identity,
             method,
-            level,
             at: crate::pkg::time::now(),
         }
     }

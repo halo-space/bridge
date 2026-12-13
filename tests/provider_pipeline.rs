@@ -1,4 +1,4 @@
-use halo::bridge::{Context, Event, Identity, Node, Output, Pipeline, Progress, Runner};
+use halo::bridge::{Context, Event, Identity, Node, Output, Pipeline, Progress, Reason, Runner};
 use halo::factor::oidc::State;
 use halo::factor::social::Github;
 use serde_json::Value;
@@ -177,6 +177,9 @@ async fn provider_identity_mismatch_denies_following_factor() {
         .unwrap();
     assert!(matches!(
         pipeline.run(&mut run, &runner).await.unwrap(),
-        Progress::Deny { ref reason, .. } if reason == "Identity mismatch"
+        Progress::Deny {
+            reason: Reason::IdentityMismatch,
+            ..
+        }
     ));
 }

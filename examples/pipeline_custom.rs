@@ -1,6 +1,6 @@
 //! 自定义密码认证只接管 password，其余节点按支持范围交给备用 Runner。
 use halo::bridge::{
-    Context, Event, Fallback, Identity, Kind, Node, Output, Pipeline, Progress, Runner,
+    Context, Event, Fallback, Identity, Kind, Node, Output, Pipeline, Progress, Reason, Runner,
 };
 use serde_json::json;
 
@@ -35,7 +35,7 @@ impl Runner for CompanyPassword {
         let input = &context.data[&node.id];
         if input["account"] != "alice" || input["password"] != "demo" {
             return Ok(Output::Fail {
-                reason: "账号或密码错误".into(),
+                reason: Reason::InvalidCredentials,
                 retry: false,
             });
         }

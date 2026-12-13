@@ -1,5 +1,7 @@
 //! 逐步执行示例。调用方收集输入，Runner 校验，Pipeline 决定下一步。
-use halo::bridge::{Context, Event, Identity, Node, Output, Pipeline, Progress, Result, Runner};
+use halo::bridge::{
+    Context, Event, Identity, Node, Output, Pipeline, Progress, Reason, Result, Runner,
+};
 use serde_json::json;
 
 struct Demo;
@@ -10,7 +12,7 @@ impl Runner for Demo {
         let input = &context.data[&node.id];
         if input["account"] != "alice" || input["password"] != "demo" {
             return Ok(Output::Fail {
-                reason: "账号或密码错误".into(),
+                reason: Reason::InvalidCredentials,
                 retry: false,
             });
         }

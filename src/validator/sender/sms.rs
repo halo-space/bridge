@@ -67,6 +67,11 @@ pub type BoxFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 /// 短信供应商适配器。新增供应商只需实现该接口。
 pub trait Sender: Send + Sync {
+    /// 仅测试适配器返回 true，避免把一次模拟调用报告为真实投递。
+    fn simulated(&self) -> bool {
+        false
+    }
+
     fn send<'a>(&'a self, phone: &'a str, code: &'a str, ttl: u64) -> BoxFuture<'a>;
 }
 
@@ -104,12 +109,22 @@ impl SmsSender {
         }
     }
 
+    pub fn simulated(&self) -> bool {
+        self.sender.simulated()
+    }
+
     pub fn config(&self) -> &SmsConfig {
         &self.config
     }
 
     /// 检查启用状态下的供应商配置，避免首次发送时才发现模板或密钥缺失。
     pub fn validate(&self) -> Result<()> {
+        if self.unsupported {
+            return Err(Error::SmsFailed(format!(
+                "Unsupported SMS provider: {}",
+                self.config.provider
+            )));
+        }
         if !self.config.enabled || self.custom {
             return Ok(());
         }
@@ -136,12 +151,6 @@ impl SmsSender {
     }
 
     pub async fn send_code(&self, phone: &str, code: &str, ttl: u64) -> Result<()> {
-        if self.unsupported {
-            return Err(Error::SmsFailed(format!(
-                "Unsupported SMS provider: {}",
-                self.config.provider
-            )));
-        }
         self.validate()?;
         if !self.is_active() {
             if self.config.strict {
@@ -227,6 +236,8 @@ mod tests {
             provider: "other".into(),
             ..SmsConfig::default()
         });
+        assert!(sender.validate().is_err());
+        assert!(!sender.is_active());
         let error = sender
             .send_code("13800138000", "123456", 300)
             .await

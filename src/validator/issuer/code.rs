@@ -2,7 +2,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 
 use crate::error::Result;
-use crate::store::{Limits, Secrets};
+use crate::store::{Limits, Rule, Secrets};
 
 #[derive(Debug, Clone, Copy)]
 pub enum Scene {
@@ -15,6 +15,18 @@ pub enum Scene {
 }
 
 impl Scene {
+    pub const SMS: &'static str = "login_sms";
+    pub const EMAIL: &'static str = "login_email";
+
+    // Login 只接收短信或邮箱目标。其他业务场景沿用调用方指定的名称。
+    fn for_target(self, target: &str) -> &'static str {
+        match self {
+            Self::Login if target.contains('@') => Self::EMAIL,
+            Self::Login => Self::SMS,
+            _ => self.name(),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Login => "login",
@@ -36,7 +48,7 @@ impl Code {
     }
 
     pub fn scene_key(scene: Scene, target: &str) -> String {
-        Self::key(scene.name(), target)
+        Self::key(scene.for_target(target), target)
     }
 
     pub fn code(digits: usize) -> String {
@@ -69,11 +81,9 @@ impl Code {
         limit: u32,
         window_secs: u64,
     ) -> Result<String> {
-        if !rate.allow(rate_key, limit, window_secs).await? {
-            return Err(crate::error::Error::AuthFailed(
-                "Rate limit exceeded".into(),
-            ));
-        }
+        rate.allow(rate_key, Rule::new(limit, window_secs))
+            .await?
+            .enforce()?;
         Self::issue(kv, key, ttl, digits).await
     }
 
@@ -89,7 +99,7 @@ impl Code {
         window_secs: u64,
     ) -> Result<String> {
         let key = Self::scene_key(scene, target);
-        let rate_key = format!("{}:{}", scene.name(), Self::target(target));
+        let rate_key = format!("{}:{}", scene.for_target(target), Self::target(target));
         Self::issue_with_rate(kv, rate, &key, &rate_key, ttl, digits, limit, window_secs).await
     }
 

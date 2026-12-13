@@ -360,12 +360,14 @@ impl Cards {
     /// 这里只做兼容性预检查，不执行任何认证节点；真正执行由 `Pipeline::run` 完成。
     pub fn run<R: Runner>(&self, pipeline: &Pipeline, runner: &R) -> Result<()> {
         pipeline.validate()?;
+        let mut missing = Vec::new();
         for node in pipeline.nodes() {
             if matches!(node.kind, super::Kind::Input) {
                 continue;
             }
-            if !runner.supports(node) {
-                return Err(Error::Unsupported(node.id.clone()));
+            match runner.validate(node) {
+                Err(Error::Missing(detail)) => missing.push(detail),
+                result => result?,
             }
             if let Some(code) = node_code(&node.kind) {
                 let op = node_op(&node.kind);
@@ -380,7 +382,11 @@ impl Cards {
                 }
             }
         }
-        Ok(())
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Missing(missing.join("\n")))
+        }
     }
 }
 
@@ -432,7 +438,7 @@ fn validate_args(node: &NodeConfig, card: &Card, code: &str) -> Result<()> {
     Ok(())
 }
 
-fn node_code(kind: &super::Kind) -> Option<&str> {
+pub(super) fn node_code(kind: &super::Kind) -> Option<&str> {
     match kind {
         super::Kind::Input => None,
         super::Kind::Check(code)
@@ -442,7 +448,7 @@ fn node_code(kind: &super::Kind) -> Option<&str> {
     }
 }
 
-fn node_op(kind: &super::Kind) -> Op {
+pub(super) fn node_op(kind: &super::Kind) -> Op {
     match kind {
         super::Kind::Input => Op::Input,
         super::Kind::Check(_) => Op::Check,

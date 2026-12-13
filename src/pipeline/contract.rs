@@ -9,7 +9,9 @@ pub(super) fn validate_input(fields: &BTreeMap<String, Field>, data: &Value) -> 
 
 pub(super) fn validate_output(node: &Node, output: &Output) -> Result<()> {
     match output {
-        Output::Pass { data, .. } => validate_fields("output", &node.output, data),
+        Output::Pass { data, .. } | Output::Deny { data, .. } => {
+            validate_fields("output", &node.output, data)
+        }
         Output::Fail { .. } => Ok(()),
     }
 }

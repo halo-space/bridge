@@ -74,6 +74,24 @@ impl Pipeline {
                 "Pipeline Run contains an unknown node".into(),
             ));
         }
+        if let Some((source, _)) = &run.pending_denial
+            && (!run.completed.contains(source)
+                || !matches!(self.nodes[source].kind, Kind::Check(_))
+                || !run.submitted.is_empty()
+                || !run.ready.is_empty()
+                || run.denied.is_some()
+                || !run.current.as_ref().is_some_and(|id| {
+                    let node = &self.nodes[id];
+                    matches!(node.kind, Kind::Effect(_))
+                        && node.edges.is_empty()
+                        && run
+                            .arrived
+                            .get(id)
+                            .is_some_and(|parents| parents.len() == 1 && parents.contains(source))
+                }))
+        {
+            return Err(Error::AuthFailed("Invalid pending denial".into()));
+        }
         let mut queued = BTreeSet::new();
         let active = |id: &String| {
             run.activated.contains(id) && !run.completed.contains(id) && !run.cancelled.contains(id)

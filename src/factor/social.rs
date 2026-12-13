@@ -22,7 +22,22 @@ pub struct Profile {
     pub email: Option<String>,
     pub phone: Option<String>,
     pub avatar: Option<String>,
+    /// 通过 with_raw 选择保留用户资料，默认省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<serde_json::Value>,
+}
+
+impl Profile {
+    /// 从同一份资料取得身份，不复制原始响应，也不再次使用授权码。
+    pub fn identity(&self) -> Identity {
+        Identity {
+            provider: self.provider.clone(),
+            subject: self.openid.clone(),
+            email: self.email.clone(),
+            phone: self.phone.clone(),
+            name: self.nickname.as_ref().or(self.username.as_ref()).cloned(),
+        }
+    }
 }
 
 impl From<Profile> for Identity {

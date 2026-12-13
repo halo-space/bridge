@@ -27,7 +27,7 @@ pub struct SmtpConfig {
     /// 是否启用真实外网邮件发送
     #[serde(default)]
     pub enabled: bool,
-    /// 未启用或配置不完整时是否返回错误；开发环境可保持 false 使用 Mock 行为。
+    /// 关闭通道时是否返回错误。非严格模式跳过发送，模拟投递需显式注入适配器。
     #[serde(default)]
     pub strict: bool,
     /// SMTP 服务器地址 (如 smtp.exmail.qq.com, smtp.aliyun.com)
@@ -57,6 +57,11 @@ pub type BoxFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 /// 邮件通道适配器。调用方可以替换 SMTP，保留统一验证码发送入口。
 pub trait Sender: Send + Sync {
+    /// 仅测试适配器返回 true，避免把一次模拟调用报告为真实投递。
+    fn simulated(&self) -> bool {
+        false
+    }
+
     fn send<'a>(
         &'a self,
         to: &'a str,
@@ -103,6 +108,12 @@ impl SmtpSender {
             config,
             custom: Some(Arc::new(sender)),
         }
+    }
+
+    pub fn simulated(&self) -> bool {
+        self.custom
+            .as_ref()
+            .is_some_and(|sender| sender.simulated())
     }
 
     pub fn config(&self) -> &SmtpConfig {
@@ -224,7 +235,9 @@ impl SmtpSender {
     /// 发送 6 位安全身份核验验证码
     pub async fn send_code(&self, to: &str, code: &str, scene: &str, ttl: u64) -> Result<()> {
         let (scene_label, scene_desc) = match scene {
-            "login" | "login_sms" => ("登录验证", "用于验证您的身份并登录企业控制台"),
+            "login" | "login_sms" | "login_email" => {
+                ("登录验证", "用于验证您的身份并登录企业控制台")
+            }
             "register" => ("账号注册", "用于激活并完成您的新账号注册"),
             "reset_password" | "reset_pwd" => ("找回密码", "用于重置您的登录安全凭证"),
             "bind_email" => ("邮箱绑定", "用于绑定您的安全工作邮箱"),

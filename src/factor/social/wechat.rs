@@ -1,5 +1,7 @@
 use super::Profile;
 use crate::error::{Error, Result};
+use crate::factor::{http::Http, profile::raw};
+use crate::types::Identity;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
@@ -15,7 +17,8 @@ pub struct Config {
 pub struct Wechat {
     config: Config,
     api: String,
-    timeout: Duration,
+    http: Http,
+    raw: bool,
 }
 
 impl Wechat {
@@ -23,7 +26,8 @@ impl Wechat {
         Self {
             config,
             api: "https://api.weixin.qq.com".into(),
-            timeout: crate::pkg::http::DEFAULT_TIMEOUT,
+            http: Http::default(),
+            raw: false,
         }
     }
 
@@ -32,8 +36,21 @@ impl Wechat {
         self
     }
 
+    /// 复用调用方的 HTTP 客户端和连接池。
+    pub fn client(mut self, client: reqwest::Client) -> Self {
+        self.http.client(client);
+        self
+    }
+
+    /// 仅在读取详细资料时保留用户资料响应。
+    #[must_use]
+    pub fn with_raw(mut self) -> Self {
+        self.raw = true;
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.max(Duration::from_secs(1));
+        self.http.timeout(timeout);
         self
     }
 
@@ -64,6 +81,9 @@ impl Wechat {
         let nickname = user_json["nickname"].as_str().map(|s| s.to_string());
         let avatar = user_json["headimgurl"].as_str().map(|s| s.to_string());
 
+        if openid.trim().is_empty() {
+            return Err(Error::OAuthError("Missing wechat subject".into()));
+        }
         Ok(Profile {
             provider: "wechat".into(),
             openid,
@@ -73,13 +93,18 @@ impl Wechat {
             email: None,
             phone: None,
             avatar,
-            raw: Some(user_json.clone()),
+            raw: None,
         })
     }
 
-    /// 使用 authorization_code 换取 access_token 并读取微信用户资料。
-    pub async fn exchange_code_for_profile(&self, code: &str) -> Result<Profile> {
-        let http = crate::pkg::http::client(self.timeout)?;
+    /// 用授权码获取统一身份。需要其他资料时，改用 profile。
+    pub async fn exchange(&self, code: &str) -> Result<Identity> {
+        self.profile(code).await.map(Identity::from)
+    }
+
+    /// 获取详细资料。通过 profile.identity() 取身份，无需再次换码。
+    pub async fn profile(&self, code: &str) -> Result<Profile> {
+        let http = &self.http;
         let mut token_url = Url::parse(&format!(
             "{}/sns/oauth2/access_token",
             self.api.trim_end_matches('/')
@@ -92,7 +117,7 @@ impl Wechat {
             .append_pair("code", code)
             .append_pair("grant_type", "authorization_code");
         let token_resp = http
-            .get(token_url)
+            .get(token_url)?
             .send()
             .await
             .map_err(|e| crate::pkg::http::provider(e, "WeChat token exchange error"))?;
@@ -136,7 +161,7 @@ impl Wechat {
             .append_pair("openid", openid)
             .append_pair("lang", "zh_CN");
         let user_resp = http
-            .get(user_url)
+            .get(user_url)?
             .send()
             .await
             .map_err(|e| crate::pkg::http::provider(e, "WeChat userinfo error"))?;
@@ -161,6 +186,11 @@ impl Wechat {
                 "WeChat userinfo failed: {message}"
             )));
         }
-        Self::parse(&user_json)
+        let mut profile = Self::parse(&user_json)?;
+        if profile.openid != openid {
+            return Err(Error::OAuthError("WeChat user identifier mismatch".into()));
+        }
+        profile.raw = self.raw.then(|| raw(user_json));
+        Ok(profile)
     }
 }

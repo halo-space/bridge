@@ -1,4 +1,4 @@
-use super::{Context, Field};
+use super::{Context, Field, Kind, Node, Reason};
 use crate::types::Identity;
 use serde::ser::Error as SerError;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ pub struct Run {
     pub arrived: BTreeMap<String, BTreeSet<String>>,
     pub failed: BTreeMap<String, BTreeSet<String>>,
     pub visits: BTreeMap<String, u32>,
-    /// 当前节点已经交给 Runner 的次数，用于落实节点 retries 上限。
+    /// 当前节点已消耗的重试次数。限流等待不占用重试额度。
     #[serde(default)]
     pub attempts: BTreeMap<String, u32>,
     pub steps: u32,
@@ -27,7 +27,10 @@ pub struct Run {
     #[serde(default)]
     pub expires_at: Option<i64>,
     #[serde(default)]
-    pub denied: Option<(String, String)>,
+    pub denied: Option<(String, Reason)>,
+    /// 拒绝已经决定，正在等待最后一个副作用执行。恢复后不得转为成功。
+    #[serde(default)]
+    pub pending_denial: Option<(String, Reason)>,
     /// 已经收到输入、等待内置执行器校验的节点。
     #[serde(default)]
     pub submitted: BTreeSet<String>,
@@ -89,7 +92,17 @@ impl Run {
         }
     }
 
-    // 下游校验节点可能首次声明一个上游输入为敏感字段。已记录的证据也需同步清理。
+    pub(super) fn protect_input(&mut self, node: &Node, data: &Value) {
+        // Passkey 也接受名为 input 的浏览器响应。其他能力可正常使用同名字段。
+        if matches!(&node.kind, Kind::Verify(code) if code=="passkey")
+            && data.get("input").is_some()
+            && self.sensitive.insert("input".into())
+        {
+            self.redact_history();
+        }
+        self.protect(&node.input, data);
+    }
+
     pub(super) fn protect(&mut self, fields: &BTreeMap<String, Field>, data: &Value) {
         let before = self.sensitive.len();
         for (name, field) in fields {
@@ -98,12 +111,17 @@ impl Run {
             }
         }
         if self.sensitive.len() != before {
-            for item in &mut self.context.evidence {
-                redact(&mut item.data, &self.sensitive);
-            }
-            for effect in self.effects.values_mut() {
-                redact(&mut effect.data, &self.sensitive);
-            }
+            self.redact_history();
+        }
+    }
+
+    // 下游可能首次声明一个上游输入为敏感字段。已记录的证据也需同步清理。
+    fn redact_history(&mut self) {
+        for item in &mut self.context.evidence {
+            redact(&mut item.data, &self.sensitive);
+        }
+        for effect in self.effects.values_mut() {
+            redact(&mut effect.data, &self.sensitive);
         }
     }
 
@@ -152,7 +170,8 @@ struct RunWire<'a> {
     attempts: &'a BTreeMap<String, u32>,
     steps: u32,
     expires_at: &'a Option<i64>,
-    denied: &'a Option<(String, String)>,
+    denied: &'a Option<(String, Reason)>,
+    pending_denial: &'a Option<(String, Reason)>,
     submitted: &'a BTreeSet<String>,
     payloads: &'a BTreeMap<String, Value>,
     pipeline_version: u16,
@@ -189,6 +208,7 @@ impl Serialize for Run {
             steps: self.steps,
             expires_at: &self.expires_at,
             denied: &self.denied,
+            pending_denial: &self.pending_denial,
             submitted: &self.submitted,
             payloads: &self.payloads,
             pipeline_version: self.pipeline_version,
@@ -217,11 +237,11 @@ pub enum Progress {
     },
     Retry {
         node: String,
-        reason: String,
+        reason: Reason,
     },
     Deny {
         node: String,
-        reason: String,
+        reason: Reason,
     },
     Done,
 }

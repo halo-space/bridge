@@ -40,9 +40,7 @@ impl Pipeline {
         let Some(local) = node.effect_key() else {
             return self.execute(run, runner).await;
         };
-        if !runner.supports(node) {
-            return Err(Error::Unsupported(node.id.clone()));
-        }
+        runner.validate(node)?;
         let key = node
             .idempotency
             .clone()
@@ -52,21 +50,29 @@ impl Pipeline {
             Claim::Busy => {
                 return Ok(Progress::Retry {
                     node: node.id.clone(),
-                    reason: "Pipeline effect is running in another process".into(),
+                    reason: Reason::Busy,
                 });
             }
             Claim::New { lease } => lease,
         };
         let event = match self.invoke(run, node, runner).await {
-            Ok(event @ Event::Pass { .. }) => event,
+            Ok(event @ Output::Pass { .. }) => event,
             result => {
                 effects.cancel(&key, &lease).await?;
-                return self.apply(run, result?);
+                return self.commit(run, node, result?);
             }
         };
         let mut next = run.clone();
-        let progress = match self.apply(&mut next, event) {
-            Ok(progress) if !matches!(progress, Progress::Deny { .. }) => progress,
+        let progress = match self.commit(&mut next, node, event) {
+            // 拒绝前的审计已完成，仍须提交它自己的幂等结果。
+            Ok(progress)
+                if !matches!(progress, Progress::Deny { .. })
+                    || (run.pending_denial.is_some()
+                        && next.completed.contains(&node.id)
+                        && next.effects.contains_key(local)) =>
+            {
+                progress
+            }
             result => {
                 effects.cancel(&key, &lease).await?;
                 let progress = result?;

@@ -7,7 +7,7 @@ mod user;
 
 pub mod identity;
 
-pub use auth::{AuthResult, Level, Method};
+pub use auth::{AuthResult, Method};
 pub use device::Device;
 pub use factor::TotpBinding;
 pub use identity::Identity;

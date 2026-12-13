@@ -24,13 +24,18 @@ jobs:
           for feature in sms mail social enterprise oidc passkey; do
             cargo check --locked --no-default-features --features "$feature" --all-targets
           done
+      - name: Test each delivery channel without the other
+        run: |
+          cargo test --locked --no-default-features --features sms --test services
+          cargo test --locked --no-default-features --features mail --test services
+      - run: cargo run --locked --no-default-features --example services
       - run: cargo check --no-default-features --features "social,enterprise"
       - run: cargo test --workspace --all-targets
       - run: cargo test --doc
       - run: cargo test --no-default-features --all-targets
       - name: Run examples
         run: |
-          for example in pipeline_custom pipeline_graph pipeline_linear pipeline_runner provider_pipeline sender_custom; do
+          for example in totp pipeline_custom pipeline_graph pipeline_linear pipeline_runner provider_pipeline sender_custom; do
             cargo run --example "$example"
           done
       - run: cargo clippy --all-targets --all-features -- -D warnings

@@ -130,7 +130,7 @@ impl RiskEngine {
         let ip_clean = ctx.client_ip.trim();
         let is_known_ip = history.known_ips.iter().any(|k| k.trim() == ip_clean);
         if !history.known_ips.is_empty() && !is_known_ip {
-            score += self.config.weight_unknown_ip as u32;
+            score = score.saturating_add(self.config.weight_unknown_ip as u32);
             factors.push(format!(
                 "NEW_IP: {}, +{}pts",
                 ip_clean, self.config.weight_unknown_ip
@@ -144,7 +144,7 @@ impl RiskEngine {
             .iter()
             .any(|u| u.trim() == ua_clean);
         if !history.known_user_agents.is_empty() && !is_known_ua {
-            score += self.config.weight_unknown_device as u32;
+            score = score.saturating_add(self.config.weight_unknown_device as u32);
             factors.push(format!(
                 "NEW_DEVICE: {}, +{}pts",
                 ua_clean, self.config.weight_unknown_device
@@ -284,7 +284,11 @@ mod tests {
                 timestamp: 1,
                 consecutive_failed_attempts: u32::MAX,
             },
-            &UserHistory::default(),
+            &UserHistory {
+                known_ips: vec!["2.2.2.2".into()],
+                known_user_agents: vec!["other".into()],
+                ..Default::default()
+            },
         );
         assert_eq!(result.score, 100);
         assert_eq!(result.decision, RiskDecision::Block);

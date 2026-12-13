@@ -71,6 +71,14 @@ impl Pipeline {
                     node.id
                 )));
             }
+            if matches!(node.kind, Kind::Input)
+                && node.edges.iter().any(|edge| edge.route.is_some())
+            {
+                return Err(Error::Internal(format!(
+                    "Pipeline input only supports a default edge: {}",
+                    node.id
+                )));
+            }
             let mut routes = BTreeSet::new();
             for edge in &node.edges {
                 if !self.nodes.contains_key(&edge.to) {

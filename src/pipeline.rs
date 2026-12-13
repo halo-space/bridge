@@ -1,7 +1,8 @@
 pub mod config;
 pub mod model;
+mod payload;
+mod reason;
 pub mod run;
-#[cfg(feature = "full")]
 pub mod services;
 
 pub use config::{
@@ -12,11 +13,12 @@ pub use model::{
     Claim, Context, Edge, Effects, Event, Evidence, Fallback, Field, Join, Kind, Node, Output,
     Runner, Sensitive,
 };
+pub use reason::Reason;
 pub use run::{Effect, Progress, Run};
-#[cfg(feature = "full")]
 pub use services::Services;
 
 mod contract;
+mod denial;
 mod effect;
 mod engine;
 mod execute;

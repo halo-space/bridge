@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// 一次节点执行的频控和锁定参数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,16 +27,38 @@ impl Rule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Allow,
-    Deny { retry_after: u64 },
+    /// 当前操作暂缓。等待秒数由调用方提供，未知时返回 None。
+    Limited {
+        retry_after: Option<u64>,
+    },
+    /// 仅锁定当前认证方式，不代表整个账号被锁定。
+    Locked {
+        retry_after: Option<u64>,
+    },
+}
+
+impl Decision {
+    pub(crate) fn enforce(self) -> Result<()> {
+        match self {
+            Self::Allow => Ok(()),
+            Self::Limited { retry_after } => Err(Error::Limited { retry_after }),
+            Self::Locked { retry_after } => Err(Error::Locked { retry_after }),
+        }
+    }
 }
 
 #[allow(async_fn_in_trait)]
 pub trait Limits: Send + Sync {
-    /// 检查当前节点是否可以在窗口内执行。
+    /// 返回 false 表示没有接入频控。Services 拒绝把带规则的节点交给此实现。
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    /// 执行前检查当前节点的频控窗口和已有锁定状态。
     ///
     /// 这个方法用于短信、邮件、验证码或其他操作频控。它不代表认证成功，
     /// 也不会自动清除认证失败次数。调用方可以用 key 区分发送频控和登录校验。
-    async fn allow(&self, key: &str, limit: u32, window_secs: u64) -> Result<bool>;
+    async fn allow(&self, key: &str, rule: Rule) -> Result<Decision>;
 
     /// 统计一次认证失败，并返回当前锁定决策。
     ///
@@ -54,12 +76,16 @@ pub trait Limits: Send + Sync {
     }
 }
 
-/// 默认不限制的实现，便于只使用内置 Services 的调用方直接启动。
+/// 不做限制的实现，不能用于声明了频控规则的内置节点。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Noop;
 
 impl Limits for Noop {
-    async fn allow(&self, _key: &str, _limit: u32, _window_secs: u64) -> Result<bool> {
-        Ok(true)
+    fn enabled(&self) -> bool {
+        false
+    }
+
+    async fn allow(&self, _key: &str, _rule: Rule) -> Result<Decision> {
+        Ok(Decision::Allow)
     }
 }

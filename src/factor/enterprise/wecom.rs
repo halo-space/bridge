@@ -1,4 +1,6 @@
+use super::Profile;
 use crate::error::{Error, Result};
+use crate::factor::{http::Http, profile::raw};
 use crate::types::Identity;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -15,7 +17,8 @@ pub struct Config {
 pub struct Wecom {
     config: Config,
     api: String,
-    timeout: Duration,
+    http: Http,
+    raw: bool,
 }
 
 impl Wecom {
@@ -23,7 +26,8 @@ impl Wecom {
         Self {
             config,
             api: "https://qyapi.weixin.qq.com".into(),
-            timeout: crate::pkg::http::DEFAULT_TIMEOUT,
+            http: Http::default(),
+            raw: false,
         }
     }
 
@@ -32,8 +36,21 @@ impl Wecom {
         self
     }
 
+    /// 复用调用方的 HTTP 客户端和连接池。
+    pub fn client(mut self, client: reqwest::Client) -> Self {
+        self.http.client(client);
+        self
+    }
+
+    /// 仅在读取详细资料时保留用户资料响应。
+    #[must_use]
+    pub fn with_raw(mut self) -> Self {
+        self.raw = true;
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.max(Duration::from_secs(1));
+        self.http.timeout(timeout);
         self
     }
 
@@ -51,9 +68,14 @@ impl Wecom {
         Ok(u.to_string())
     }
 
-    /// 使用 code 换取企微内部成员 userid
-    pub async fn exchange_code_for_user(&self, code: &str) -> Result<serde_json::Value> {
-        let http = crate::pkg::http::client(self.timeout)?;
+    /// 用授权码获取统一身份。需要其他资料时，改用 profile。
+    pub async fn exchange(&self, code: &str) -> Result<Identity> {
+        self.profile(code).await.map(Identity::from)
+    }
+
+    /// 获取详细资料。通过 profile.identity() 取身份，无需再次换码。
+    pub async fn profile(&self, code: &str) -> Result<Profile> {
+        let http = &self.http;
 
         // 1. 获取 access_token
         let mut token_url = Url::parse(&format!(
@@ -66,7 +88,7 @@ impl Wecom {
             .append_pair("corpid", &self.config.corp_id)
             .append_pair("corpsecret", &self.config.corp_secret);
         let token_resp = http
-            .get(token_url)
+            .get(token_url)?
             .send()
             .await
             .map_err(|e| crate::pkg::http::provider(e, "WeCom access_token network error"))?;
@@ -97,7 +119,7 @@ impl Wecom {
             .append_pair("access_token", access_token)
             .append_pair("code", code);
         let user_resp = http
-            .get(user_url)
+            .get(user_url)?
             .send()
             .await
             .map_err(|e| crate::pkg::http::provider(e, "WeCom user_info network error"))?;
@@ -110,14 +132,22 @@ impl Wecom {
         )
         .await?;
 
-        Ok(user_json)
+        let identity = Self::identity(&user_json)?;
+        let avatar = user_json["avatar"].as_str().map(str::to_owned);
+        Ok(Profile::new(
+            identity,
+            avatar,
+            self.raw.then(|| raw(user_json)),
+        ))
     }
 
+    /// 仅转换调用方已取得的成员资料，不发起请求。
     pub fn identity(value: &serde_json::Value) -> Result<Identity> {
         let subject = value
             .get("UserId")
             .or_else(|| value.get("userid"))
             .and_then(|v| v.as_str())
+            .filter(|subject| !subject.trim().is_empty())
             .ok_or_else(|| Error::AuthFailed("WeCom identity is missing subject".into()))?;
         let mut identity = Identity::new("wecom", subject);
         if let Some(email) = value.get("email").and_then(|v| v.as_str()) {

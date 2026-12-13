@@ -393,6 +393,15 @@ fn test_token_issue_and_verify_rs256_and_jwks() {
         .expect("verify audience");
     assert_eq!(verified_aud.aud, Some("halo-client".to_string()));
 
+    assert!(claims.provider.is_none());
+    let issuer = service.with_provider();
+    let id = issuer
+        .issue_id_token("halo-client".into(), &user, None)
+        .unwrap();
+    let verified = issuer.verify_id("halo-client", &id, None).unwrap();
+    assert_eq!(verified.provider.as_deref(), Some("local"));
+    assert_eq!(verified.sub, user.subject);
+
     // 3. 验证 JWKS 导出
     let jwks = token::JwksResponse::from_rsa_pem(&pub_pem_str, "key-2026").unwrap();
     assert_eq!(jwks.keys.len(), 1);
@@ -448,13 +457,17 @@ fn test_token_rsa_key_rotation_selects_by_kid() {
         "new",
         keys,
     )
-    .unwrap();
-    let identity = Identity::new("password", "rotation-user");
+    .unwrap()
+    .with_provider();
+    let identity = Identity::new("github", "rotation-user");
 
     let (old_access, _) = old.issue_identity("console", &identity, None).unwrap();
     let (new_access, _) = current.issue_identity("console", &identity, None).unwrap();
-    assert!(current.verify_access("console", &old_access).is_ok());
-    assert!(current.verify_access("console", &new_access).is_ok());
+    let previous = current.verify_access("console", &old_access).unwrap();
+    let active = current.verify_access("console", &new_access).unwrap();
+    assert_eq!(previous.provider, None);
+    assert_eq!(active.provider.as_deref(), Some("github"));
+    assert_eq!(previous.sub, active.sub);
 
     let missing_kid =
         token::Token::with_rsa_pem("halo-idp", 3600, 86400, &new_private_pem, &new_public_pem);
@@ -653,6 +666,16 @@ fn external_oidc_authorize_and_id_token_validation() {
             .verify_id(&sign(&multiple_audience), &discovery, Some("nonce-1"))
             .is_ok()
     );
+    for field in ["iss", "aud", "sub", "iat", "exp"] {
+        let mut incomplete = claims.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(
+            provider
+                .verify_id(&sign(&incomplete), &discovery, Some("nonce-1"))
+                .is_err(),
+            "missing {field}"
+        );
+    }
     let mut wrong_issuer = claims.clone();
     wrong_issuer["iss"] = serde_json::json!("https://evil.example");
     assert!(
@@ -1036,6 +1059,9 @@ async fn test_magic_link_single_use() {
     assert!(IssueMagic::issue(overflow, "user@example.com", None, "login").is_err());
 }
 
+#[path = "bridge/provider.rs"]
+mod provider;
+
 #[tokio::test]
 async fn test_oidc_code_keeps_nonce_and_survives_failed_pkce() {
     let kv = MemSecrets::new();
@@ -1409,8 +1435,13 @@ fn test_totp_and_recovery_codes() {
     // 1. 生成秘钥与绑定链接
     let secret = halo::pkg::totp::Totp::generate_secret();
     assert!(!secret.is_empty());
-    let uri =
-        halo::pkg::totp::Totp::generate_otpauth_uri("HaloIAM", "user@halo.run", &secret).unwrap();
+    let uri = halo::pkg::totp::Totp::generate_otpauth_uri(
+        "HaloIAM",
+        "user@halo.run",
+        &secret,
+        Default::default(),
+    )
+    .unwrap();
     assert!(uri.starts_with("otpauth://totp/HaloIAM:user@halo.run"));
 
     // 2. 生成动态口令与核验
@@ -1418,12 +1449,11 @@ fn test_totp_and_recovery_codes() {
     let code = halo::pkg::totp::Totp::generate_code(&secret, now).unwrap();
     assert_eq!(code.len(), 6);
     assert!(halo::pkg::totp::Totp::verify_code(&secret, &code, now).unwrap());
-    assert!(!halo::pkg::totp::Totp::verify_code(&secret, "000000", now).unwrap());
+    assert!(!halo::pkg::totp::Totp::verify_code(&secret, "invalid", now).unwrap());
     let config = halo::pkg::totp::Config {
         algorithm: halo::pkg::totp::Algorithm::Sha256,
         digits: 8,
         period: 60,
-        window: 0,
     };
     let code = halo::pkg::totp::Totp::generate_with(&secret, now, config).unwrap();
     assert_eq!(code.len(), 8);
@@ -1631,4 +1661,51 @@ async fn test_passkey_fixture_register_request_verify() {
     assert_eq!(updated.sign_count, 1);
     assert!(updated.last_used_at.is_some());
     assert_eq!(updated.data, result.data);
+}
+
+#[tokio::test]
+async fn passkey_state_can_exceed_the_normal_pipeline_string_limit() {
+    use halo::bridge::{Context, Node, Output, Pipeline, Progress, Runner};
+    struct Start(IssuePasskey, Vec<Passkey>);
+    impl Runner for Start {
+        async fn run(&self, _: &Node, _: &Context) -> halo::Result<Output> {
+            let start = self.0.request(&self.1)?;
+            assert!(start.state.len() > 8192);
+            Ok(Output::Pass {
+                routes: vec![],
+                identity: None,
+                at: 1,
+                data: serde_json::json!({"mode":"request","options":start.options,"state":start.state}),
+            })
+        }
+    }
+    let rp = "etools-dev.example.com";
+    let origin = "https://etools-dev.example.com:8080";
+    let issuer = IssuePasskey::new(rp, origin, "Halo").unwrap();
+    let verifier = VerifyPasskey::new(rp, origin, "Halo").unwrap();
+    let start = issuer.issue("employee:42", "user", "User").unwrap();
+    let mut state: serde_json::Value = serde_json::from_str(&start.state).unwrap();
+    state["state"]["rs"]["challenge"] =
+        serde_json::json!("FQky0FqnmV5KYqFU96E9aApSIRtjXiKcVFUf8Am8iDQ");
+    let key = verifier
+        .register(
+            include_str!("fixtures/passkey_register.json"),
+            &state.to_string(),
+        )
+        .unwrap();
+    let runner = Start(issuer, vec![key; 8]);
+    let p = Pipeline::new(
+        "start",
+        vec![
+            Node::issue("start", "passkey").edge(None::<String>, "next"),
+            Node::input("next", vec!["credential".into()]),
+        ],
+    );
+    let (mut r, _) = p.start(Context::default()).unwrap();
+    assert!(
+        matches!(p.run(&mut r,&runner).await.unwrap(), Progress::Need{node,..} if node=="next")
+    );
+    assert!(serde_json::to_vec(&r).is_err());
+    r.clear();
+    p.restore(&serde_json::to_vec(&r).unwrap(), 1).unwrap();
 }

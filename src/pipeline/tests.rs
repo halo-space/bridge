@@ -134,17 +134,14 @@ fn handles_all_and_any_branch_failures() {
             &mut run,
             Event::Fail {
                 node: "a".into(),
-                reason: "bad".into(),
+                reason: Reason::Custom("bad".into()),
                 retry: false,
             },
         )
         .unwrap(),
-        Progress::Need { ref node, .. } if node == "b"
+        Progress::Deny { ref node, ref reason } if node=="a" && reason==&Reason::Custom("bad".into())
     ));
-    assert!(matches!(
-        all.apply(&mut run, pass("b", &[])).unwrap(),
-        Progress::Deny { .. }
-    ));
+    assert!(!run.completed.contains("b"));
 
     let any = Pipeline::new(
         "start",
@@ -163,7 +160,7 @@ fn handles_all_and_any_branch_failures() {
         &mut run,
         Event::Fail {
             node: "a".into(),
-            reason: "bad".into(),
+            reason: Reason::Custom("bad".into()),
             retry: false,
         },
     )
@@ -173,7 +170,7 @@ fn handles_all_and_any_branch_failures() {
             &mut run,
             Event::Fail {
                 node: "b".into(),
-                reason: "bad".into(),
+                reason: Reason::Custom("bad".into()),
                 retry: false,
             },
         )
@@ -276,7 +273,7 @@ fn supports_retry_and_bounded_cycles() {
                 &mut run,
                 Event::Fail {
                     node: "captcha".into(),
-                    reason: "wrong".into(),
+                    reason: Reason::Custom("wrong".into()),
                     retry: true,
                 },
             )
@@ -421,7 +418,7 @@ fn deny_is_terminal_after_a_failed_leaf() {
             &mut run,
             Event::Fail {
                 node: "check".into(),
-                reason: "invalid".into(),
+                reason: Reason::Custom("invalid".into()),
                 retry: false,
             },
         )

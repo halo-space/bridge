@@ -13,7 +13,7 @@ impl Runner for Trace {
         self.0.lock().unwrap().push(node.id.clone());
         if node.args["fail"] == true {
             return Ok(Output::Fail {
-                reason: "denied".into(),
+                reason: Reason::Custom("denied".into()),
                 retry: false,
             });
         }
@@ -651,4 +651,321 @@ fn restore_rejects_conflicting_queue_entries_and_empty_runs() {
         );
     }
     assert!(pipeline.max_steps(0).validate().is_err());
+}
+
+#[tokio::test]
+async fn required_failure_stops_queued_effects_and_keeps_the_original_error() {
+    let p = Pipeline::new(
+        "fork",
+        vec![
+            Node::check("fork", "fork")
+                .args(json!({"routes":["a","b"]}))
+                .edge(Some("a"), "password")
+                .edge(Some("b"), "notify"),
+            Node::check("password", "password")
+                .args(json!({"fail":true}))
+                .edge(None::<String>, "audit"),
+            Node::effect("notify", "notify").edge(None::<String>, "audit"),
+            Node::effect("audit", "audit"),
+        ],
+    );
+    let trace = Trace::default();
+    let (mut run, _) = p.start(Context::default()).unwrap();
+    let denied = p.run(&mut run, &trace).await.unwrap();
+    assert_eq!(
+        denied,
+        Progress::Deny {
+            node: "password".into(),
+            reason: Reason::Custom("denied".into())
+        }
+    );
+    assert_eq!(*trace.0.lock().unwrap(), ["fork", "password"]);
+    assert_eq!(p.run(&mut run, &trace).await.unwrap(), denied);
+}
+
+#[tokio::test]
+async fn all_keeps_distinct_fields_and_rejects_ambiguous_values() {
+    for conflict in [false, true] {
+        let p = Pipeline::new(
+            "split",
+            vec![
+                Node::check("split", "fork")
+                    .args(json!({"routes":["a","b"]}))
+                    .edge(Some("a"), "left")
+                    .edge(Some("b"), "right"),
+                Node::check("left", "left")
+                    .args(json!({"result":{"a":1}}))
+                    .edge(None::<String>, "join"),
+                Node::check("right", "right")
+                    .args(json!({"result":if conflict {json!({"a":2})}else{json!({"b":2})}}))
+                    .edge(None::<String>, "join"),
+                Node::effect("join", "audit"),
+            ],
+        );
+        let (mut r, _) = p.start(Context::default()).unwrap();
+        let trace = Trace::default();
+        let progress = p.run(&mut r, &trace).await.unwrap();
+        if conflict {
+            assert!(matches!(progress, Progress::Deny { .. }));
+            assert!(!r.completed.contains("join"));
+        } else {
+            assert_eq!(progress, Progress::Done);
+            assert_eq!(r.payloads["join"], json!({"a":1,"b":2}));
+        }
+    }
+}
+
+#[test]
+fn input_has_no_runner_to_choose_a_named_route() {
+    let p = Pipeline::new(
+        "input",
+        vec![
+            Node::input("input", vec!["phone".into()]).edge(Some("ok"), "next"),
+            Node::issue("next", "sms"),
+        ],
+    );
+    assert!(p.validate().is_err());
+}
+
+#[tokio::test]
+async fn denial_cannot_be_overridden_by_any_or_effect_replay() {
+    #[derive(Default)]
+    struct Policy(Trace);
+    impl Runner for Policy {
+        async fn run(&self, node: &Node, ctx: &Context) -> Result<Output> {
+            if node.id == "block" {
+                return Ok(Output::Deny {
+                    route: Some("audit".into()),
+                    reason: Reason::Custom("policy".into()),
+                    data: json!({"denied":true}),
+                    at: 1,
+                });
+            }
+            self.0.run(node, ctx).await
+        }
+    }
+    let p = Pipeline::new(
+        "fork",
+        vec![
+            Node::check("fork", "both")
+                .args(json!({"routes":["deny","other"]}))
+                .edge(Some("deny"), "block")
+                .edge(Some("other"), "backup"),
+            Node::check("block", "policy")
+                .edge(Some("audit"), "log")
+                .edge(None::<String>, "join"),
+            Node::effect("backup", "other").edge(None::<String>, "join"),
+            Node::effect("join", "success").join(Join::Any),
+            Node::effect("log", "audit").once(true),
+        ],
+    );
+    let store = Store::default();
+    let runner = Policy::default();
+    let (mut r, _) = p.start(Context::default()).unwrap();
+    p.execute(&mut r, &runner).await.unwrap();
+    p.execute(&mut r, &runner).await.unwrap();
+    assert_eq!(r.current.as_deref(), Some("log"));
+    let mut invalid = r.clone();
+    invalid.pending_denial = Some(("fork".into(), Reason::Custom("wrong source".into())));
+    assert!(
+        p.restore(&serde_json::to_vec(&invalid).unwrap(), 1)
+            .is_err()
+    );
+    let bytes = serde_json::to_vec(&r).unwrap();
+    for _ in 0..2 {
+        let mut copy = p.restore(&bytes, 1).unwrap();
+        let denied = p.run_with(&mut copy, &runner, &store).await.unwrap();
+        assert_eq!(
+            denied,
+            Progress::Deny {
+                node: "block".into(),
+                reason: Reason::Custom("policy".into())
+            }
+        );
+        let mut final_state = p.restore(&serde_json::to_vec(&copy).unwrap(), 1).unwrap();
+        assert_eq!(p.run(&mut final_state, &runner).await.unwrap(), denied);
+    }
+    assert!(store.0.lock().unwrap().is_some());
+    assert_eq!(store.2.load(Ordering::SeqCst), 0);
+    assert_eq!(*runner.0.0.lock().unwrap(), ["fork", "log"]);
+}
+
+#[tokio::test]
+async fn any_skips_failed_branch_intermediates_and_preserves_final_failure() {
+    for both_fail in [false, true] {
+        let p = Pipeline::new(
+            "fork",
+            vec![
+                Node::check("fork", "both")
+                    .args(json!({"routes":["a","b"]}))
+                    .edge(Some("a"), "first")
+                    .edge(Some("b"), "second"),
+                Node::check("first", "first")
+                    .args(json!({"fail":true}))
+                    .edge(None::<String>, "skip"),
+                Node::effect("skip", "skip").edge(None::<String>, "join"),
+                Node::check("second", "second")
+                    .args(json!({"fail":both_fail}))
+                    .edge(None::<String>, "join"),
+                Node::effect("join", "log").join(Join::Any),
+            ],
+        );
+        let (mut run, _) = p.start(Context::default()).unwrap();
+        let trace = Trace::default();
+        let result = p.run(&mut run, &trace).await.unwrap();
+        if both_fail {
+            assert_eq!(
+                result,
+                Progress::Deny {
+                    node: "second".into(),
+                    reason: Reason::Custom("denied".into())
+                }
+            );
+        } else {
+            assert_eq!(result, Progress::Done);
+        }
+        assert!(!trace.0.lock().unwrap().iter().any(|node| node == "skip"));
+    }
+}
+
+#[test]
+fn passkey_state_exception_is_scoped_and_bounded() {
+    for (kind, key, size, allowed) in [
+        ("passkey", "state", 256 * 1024, true),
+        ("passkey", "state", 256 * 1024 + 1, false),
+        ("passkey", "other", 8193, false),
+        ("custom", "state", 8193, false),
+    ] {
+        for input in [true, false] {
+            let mut nodes = vec![Node::verify("verify", kind)];
+            if input {
+                nodes.push(Node::input("input", vec![key.into()]).edge(None::<String>, "verify"));
+            }
+            let id = if input { "input" } else { "verify" };
+            let p = Pipeline::new(id, nodes);
+            let (mut r, _) = p.start(Context::default()).unwrap();
+            let result = p.resume(
+                &mut r,
+                Event::Input {
+                    node: id.into(),
+                    data: json!({(key):"x".repeat(size)}),
+                    at: 1,
+                },
+            );
+            assert_eq!(result.is_ok(), allowed);
+            if allowed {
+                assert!(serde_json::to_vec(&r).is_err());
+                r.clear();
+                p.restore(&serde_json::to_vec(&r).unwrap(), 1).unwrap();
+            } else {
+                assert_eq!(r.steps, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn passkey_input_alias_is_cleared_before_persistence() {
+    let p = Pipeline::new(
+        "entry",
+        vec![
+            Node::input("entry", vec!["input".into()]).edge(None::<String>, "verify"),
+            Node::verify("verify", "passkey"),
+        ],
+    );
+    let (mut run, _) = p.start(Context::default()).unwrap();
+    p.resume(
+        &mut run,
+        Event::Input {
+            node: "entry".into(),
+            data: json!({"input":"test-response"}),
+            at: 1,
+        },
+    )
+    .unwrap();
+    assert!(serde_json::to_vec(&run).is_err());
+    run.clear();
+    let bytes = serde_json::to_vec(&run).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("test-response"));
+    p.restore(&bytes, 1).unwrap();
+}
+
+#[test]
+fn input_schema_permits_only_one_default_edge() {
+    let cards = Cards::new().field(Op::Input, "form", "account", "string", false);
+    let schema = cards.schema();
+    let edges = &schema["properties"]["nodes"]["items"]["oneOf"][0]["properties"]["edges"];
+    assert_eq!(edges["maxItems"], 1);
+    assert_eq!(edges["items"]["properties"]["route"]["type"], "null");
+}
+
+#[tokio::test]
+async fn limited_effect_releases_lease_and_still_respects_global_budget() {
+    struct Waiting;
+    impl Runner for Waiting {
+        async fn run(&self, _: &Node, _: &Context) -> Result<Output> {
+            Ok(Output::Fail {
+                reason: Reason::Limited { retry_after: None },
+                retry: false,
+            })
+        }
+    }
+    let p = Pipeline::new(
+        "send",
+        vec![Node::effect("send", "sms.send").once(true).limit(1)],
+    )
+    .max_steps(2);
+    let (mut run, _) = p.start(Context::default()).unwrap();
+    let store = Store::default();
+    for _ in 0..2 {
+        assert_eq!(
+            p.run_with(&mut run, &Waiting, &store).await.unwrap(),
+            Progress::Retry {
+                node: "send".into(),
+                reason: Reason::Limited { retry_after: None }
+            }
+        );
+        assert_eq!(run.visits["send"], 1);
+        assert!(run.attempts.is_empty());
+    }
+    assert_eq!(
+        p.run_with(&mut run, &Waiting, &store).await.unwrap(),
+        Progress::Deny {
+            node: "send".into(),
+            reason: Reason::StepLimit
+        }
+    );
+    assert_eq!(store.1.load(Ordering::SeqCst), 2);
+    assert_eq!(store.2.load(Ordering::SeqCst), 2);
+    assert!(store.0.lock().unwrap().is_none());
+}
+
+#[test]
+fn structured_reasons_keep_their_wire_format() {
+    for (reason, expected) in [
+        (
+            Reason::InvalidCredentials,
+            json!({"code":"invalid_credentials"}),
+        ),
+        (Reason::InvalidCode, json!({"code":"invalid_code"})),
+        (Reason::ExpiredCode, json!({"code":"expired_code"})),
+        (
+            Reason::Limited {
+                retry_after: Some(30),
+            },
+            json!({"code":"limited","details":{"retry_after":30}}),
+        ),
+        (
+            Reason::Locked { retry_after: None },
+            json!({"code":"locked","details":{"retry_after":null}}),
+        ),
+        (
+            Reason::Custom("policy".into()),
+            json!({"code":"custom","details":"policy"}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&reason).unwrap(), expected);
+        assert_eq!(serde_json::from_value::<Reason>(expected).unwrap(), reason);
+    }
+    assert!(serde_json::from_value::<Reason>(json!("old error string")).is_err());
 }

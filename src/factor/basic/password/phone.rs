@@ -1,8 +1,7 @@
 use crate::error::{Error, Result};
 use crate::pkg::password::{Codecs, Password};
 use crate::store::Users;
-use crate::types::User;
-use crate::types::{AuthResult, Level, Method};
+use crate::types::{AuthResult, Method, User};
 
 /// 手机号 + 密码登录。
 pub struct Phone;
@@ -10,11 +9,7 @@ pub struct Phone;
 impl Phone {
     pub async fn result<S: Users>(store: &S, phone: &str, password: &str) -> Result<AuthResult> {
         let user = Self::authenticate(store, phone, password).await?;
-        Ok(AuthResult::new(
-            user.identity(),
-            Method::Password,
-            Level::First,
-        ))
+        Ok(AuthResult::new(user.identity(), Method::Password))
     }
 
     pub async fn authenticate<S: Users>(store: &S, phone: &str, password: &str) -> Result<User> {

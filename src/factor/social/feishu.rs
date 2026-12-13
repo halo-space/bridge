@@ -1,5 +1,7 @@
 use super::Profile;
 use crate::error::{Error, Result};
+use crate::factor::{http::Http, profile::raw};
+use crate::types::Identity;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use url::Url;
@@ -14,7 +16,8 @@ pub struct Config {
 pub struct Feishu {
     config: Config,
     api: String,
-    timeout: Duration,
+    http: Http,
+    raw: bool,
 }
 
 impl Feishu {
@@ -22,7 +25,8 @@ impl Feishu {
         Self {
             config,
             api: "https://open.feishu.cn".into(),
-            timeout: crate::pkg::http::DEFAULT_TIMEOUT,
+            http: Http::default(),
+            raw: false,
         }
     }
 
@@ -31,8 +35,21 @@ impl Feishu {
         self
     }
 
+    /// 复用调用方的 HTTP 客户端和连接池。
+    pub fn client(mut self, client: reqwest::Client) -> Self {
+        self.http.client(client);
+        self
+    }
+
+    /// 仅在读取详细资料时保留用户资料响应。
+    #[must_use]
+    pub fn with_raw(mut self) -> Self {
+        self.raw = true;
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.max(Duration::from_secs(1));
+        self.http.timeout(timeout);
         self
     }
 
@@ -68,6 +85,9 @@ impl Feishu {
         let phone = data["mobile"].as_str().map(|s| s.to_string());
         let avatar = data["avatar_url"].as_str().map(|s| s.to_string());
 
+        if open_id.trim().is_empty() {
+            return Err(Error::OAuthError("Missing feishu subject".into()));
+        }
         Ok(Profile {
             provider: "feishu".into(),
             openid: open_id,
@@ -77,17 +97,18 @@ impl Feishu {
             email,
             phone,
             avatar,
-            raw: Some(user_json.clone()),
+            raw: None,
         })
     }
 
-    /// 使用 authorization_code 向飞书换取 user_access_token 并拉取用户信息返回标准化 Profile
-    pub async fn exchange_code_for_profile(
-        &self,
-        code: &str,
-        _redirect_uri: &str,
-    ) -> Result<Profile> {
-        let http = crate::pkg::http::client(self.timeout)?;
+    /// 用授权码获取统一身份。需要其他资料时，改用 profile。
+    pub async fn exchange(&self, code: &str) -> Result<Identity> {
+        self.profile(code).await.map(Identity::from)
+    }
+
+    /// 获取详细资料。通过 profile.identity() 取身份，无需再次换码。
+    pub async fn profile(&self, code: &str) -> Result<Profile> {
+        let http = &self.http;
 
         // 1. 获取 app_access_token
         let app_token_url = format!(
@@ -100,7 +121,7 @@ impl Feishu {
         });
 
         let app_resp = http
-            .post(app_token_url)
+            .post(app_token_url)?
             .json(&app_body)
             .send()
             .await
@@ -133,7 +154,7 @@ impl Feishu {
         });
 
         let token_resp = http
-            .post(user_token_url)
+            .post(user_token_url)?
             .header("Authorization", format!("Bearer {app_access_token}"))
             .json(&user_token_body)
             .send()
@@ -161,7 +182,7 @@ impl Feishu {
             self.api.trim_end_matches('/')
         );
         let user_resp = http
-            .get(user_info_url)
+            .get(user_info_url)?
             .header("Authorization", format!("Bearer {user_access_token}"))
             .send()
             .await
@@ -175,6 +196,8 @@ impl Feishu {
         )
         .await?;
 
-        Self::parse(&user_json)
+        let mut profile = Self::parse(&user_json)?;
+        profile.raw = self.raw.then(|| raw(user_json));
+        Ok(profile)
     }
 }
