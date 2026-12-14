@@ -27,7 +27,11 @@ fn token() -> Token {
     Token::new("test-key-for-token-source-round-trip", "halo", 60, 600)
 }
 
-async fn exchange(clients: &MemClients, service: &Token, kv: &MemSecrets) -> oidc::TokenResponse {
+async fn exchange(
+    clients: &impl halo::Clients,
+    service: &Token,
+    kv: &MemSecrets,
+) -> oidc::TokenResponse {
     let (verifier, challenge) = oidc::Pkce::new();
     let code = oidc::Flow::issue_code_with_nonce(
         kv,
@@ -142,4 +146,59 @@ async fn rotation_never_guesses_the_provider_or_ignores_the_issuance_setting() {
         .await;
         assert_eq!(verify(&rotated, None, None), Some(deadline));
     }
+}
+
+#[tokio::test]
+async fn exchange_reads_the_client_only_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Directory(AtomicUsize);
+    impl halo::Clients for Directory {
+        async fn find_client(&self, _: &str) -> halo::Result<Option<OAuthClient>> {
+            let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+            Ok(Some(clients(first).client))
+        }
+    }
+    let directory = Directory(AtomicUsize::new(0));
+    let response = exchange(&directory, &token(), &MemSecrets::new()).await;
+    assert!(response.refresh_token.is_some());
+    assert_eq!(directory.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn refresh_only_retains_authorized_scopes() {
+    let service = token().with_provider();
+    let store = MemSecrets::new();
+    let mut client = clients(true);
+    let (_, refresh) = service
+        .issue_identity(
+            "web",
+            &Identity::new("github", "user"),
+            Some("openid email".into()),
+        )
+        .unwrap();
+    client.client.scope = "phone".into();
+    let request = serde_json::from_value(
+        json!({"grant_type":"refresh_token","refresh_token":refresh,"client_id":"web"}),
+    )
+    .unwrap();
+    assert!(matches!(
+        oidc::Flow::refresh_token(&client, &service, &store, &request).await,
+        Err(halo::Error::InvalidClient(_))
+    ));
+    client.client.scope = "email phone".into();
+    let result = rotate(&client, &service, &store, &refresh).await;
+    assert_eq!(result.scope.as_deref(), Some("email"));
+    assert!(result.id_token.is_none());
+    assert_eq!(
+        service
+            .verify_access("web", &result.access_token)
+            .unwrap()
+            .scope,
+        result.scope
+    );
+    let claims = service
+        .verify_refresh("web", result.refresh_token.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(claims.scope, result.scope);
+    assert_eq!(claims.provider.as_deref(), Some("github"));
 }

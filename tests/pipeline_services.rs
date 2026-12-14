@@ -109,7 +109,7 @@ impl Factors for BrokenFactors {
 struct PasskeyMem;
 
 impl Passkeys for PasskeyMem {
-    async fn save(&self, _subject: &str, _passkey: Passkey) -> halo::Result<()> {
+    async fn save(&self, _passkey: Passkey) -> halo::Result<()> {
         Err(Error::Internal("unused in this test".into()))
     }
 
@@ -117,7 +117,7 @@ impl Passkeys for PasskeyMem {
         Err(Error::Internal("unused in this test".into()))
     }
 
-    async fn list(&self, _subject: &str) -> halo::Result<Vec<Passkey>> {
+    async fn list(&self, _identity: &halo::Identity) -> halo::Result<Vec<Passkey>> {
         Err(Error::Internal("unused in this test".into()))
     }
 
@@ -856,7 +856,13 @@ async fn device_time_comes_from_the_server_and_nonce_is_single_use() {
     let public = RsaPublicKey::from(&key)
         .to_public_key_pem(LineEnding::LF)
         .unwrap();
-    let device = Device::new("laptop", "alice", "test", public, 1);
+    let device = Device::new(
+        "laptop",
+        &halo::Identity::new("local", "alice"),
+        "test",
+        public,
+        1,
+    );
     let nonce = device.issue_nonce(&secrets, 300).await.unwrap();
     services
         .devices
@@ -869,10 +875,19 @@ async fn device_time_comes_from_the_server_and_nonce_is_single_use() {
     let now = halo::pkg::time::now();
     // 过期签名即使自报了匹配的当前时间和更长窗口也必须被拒绝。
     // 随后的有效签名应成功一次，重复使用同一个 nonce 必须失败。
-    for (at, accepted) in [(now - 3600, false), (now, true), (now, false)] {
+    for (at, accepted, other) in [
+        (now - 3600, false, false),
+        (now, false, true),
+        (now, true, false),
+        (now, false, false),
+    ] {
         let digest = Sha256::digest(format!("laptop:{nonce}:{at}").as_bytes());
         let signature = key.sign(Pkcs1v15Sign::new::<Sha256>(), &digest).unwrap();
-        let (mut run, _) = pipeline.start(Context::default()).unwrap();
+        let mut ctx = Context::default();
+        if other {
+            ctx.identity = Some(halo::Identity::new("github", "alice"));
+        }
+        let (mut run, _) = pipeline.start(ctx).unwrap();
         pipeline
             .resume(
                 &mut run,
@@ -889,10 +904,12 @@ async fn device_time_comes_from_the_server_and_nonce_is_single_use() {
         let result = pipeline.run(&mut run, &services).await.unwrap();
         if accepted {
             assert_eq!(result, Progress::Done);
-            assert_eq!(run.context.identity.unwrap().subject, "alice");
+            let identity = run.context.identity.unwrap();
+            assert_eq!(identity.subject, "alice");
+            assert_eq!(identity.provider, "local");
         } else {
             assert!(matches!(result, Progress::Deny { .. }));
-            assert!(run.context.identity.is_none());
+            assert_eq!(run.context.identity.is_some(), other);
         }
     }
 }
@@ -1249,7 +1266,8 @@ async fn password_retry_after_present_keeps_account_and_forgets_old_password() {
         vec![
             Node::input("input", vec!["account".into(), "password".into()])
                 .edge(None::<String>, "present"),
-            Node::check("present", "present").edge(None::<String>, "password"),
+            Node::check("present", "present").edge(None::<String>, "again"),
+            Node::check("again", "present").edge(None::<String>, "password"),
             Node::verify("password", "password")
                 .retries(1)
                 .edge(None::<String>, "audit"),

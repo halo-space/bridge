@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 /// 持久化的 Passkey。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Passkey {
+    pub provider: String,
     pub subject: String,
     pub credential_id: String,
     pub public_key: String,
@@ -42,6 +43,7 @@ mod tests {
 
     fn passkey(sign_count: u32) -> Passkey {
         Passkey {
+            provider: "local".into(),
             subject: String::new(),
             credential_id: "id".into(),
             public_key: "key".into(),

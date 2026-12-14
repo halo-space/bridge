@@ -88,6 +88,32 @@ where
         self.resolve(node, None).map(|_| ())
     }
 
+    fn validate_start(&self, node: &Node, context: &Context) -> Result<()> {
+        self.validate(node)?;
+        if matches!(&node.kind,Kind::Issue(code) if code=="passkey") && context.identity.is_none() {
+            return Err(Error::Missing(format!(
+                "{}: Passkey requires an existing identity",
+                node.id
+            )));
+        }
+        if matches!(&node.kind, Kind::Verify(kind) if kind == "totp") && context.identity.is_none()
+        {
+            if !node.input.is_empty()
+                && !node
+                    .input
+                    .get("account")
+                    .is_some_and(|field| field.required)
+            {
+                return Err(Error::Missing(format!(
+                    "{}: TOTP login requires account and Users, or an existing identity",
+                    node.id
+                )));
+            }
+            required(&self.users, "Users")?;
+        }
+        Ok(())
+    }
+
     async fn run(&self, node: &Node, context: &Context) -> Result<Output> {
         let (action, rule) = self.resolve(node, Some(context))?;
         let guard = match limits::allow(self.limits.as_ref(), rule, node, context).await {
@@ -108,8 +134,9 @@ where
                 device::issue(
                     required(&self.devices, "Devices")?,
                     secrets()?,
+                    context,
                     data()?,
-                    self.options.code_ttl,
+                    self.options.device_ttl,
                 )
                 .await
             }
@@ -118,7 +145,7 @@ where
                 passkey_issue::run(
                     required(&self.options.passkey_issue, "issuer::Passkey")?,
                     self.passkeys.as_ref(),
-                    data()?,
+                    context.data.get(&node.id).unwrap_or(&Value::Null),
                     context,
                 )
                 .await

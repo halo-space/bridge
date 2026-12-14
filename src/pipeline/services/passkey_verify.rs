@@ -17,11 +17,17 @@ pub(super) async fn run(
         .find(&auth.credential_id)
         .await?
         .ok_or_else(|| Error::WebAuthnError("Passkey is not registered".into()))?;
-    if stored.subject.trim().is_empty() {
-        return Err(Error::WebAuthnError("Passkey subject is missing".into()));
+    if stored.provider != auth.provider
+        || stored.subject != auth.subject
+        || stored.subject.trim().is_empty()
+        || stored.provider.trim().is_empty()
+    {
+        return Err(Error::WebAuthnError(
+            "Passkey ownership is inconsistent".into(),
+        ));
     }
     if let Some(identity) = &context.identity
-        && identity.subject != stored.subject
+        && (identity.provider != stored.provider || identity.subject != stored.subject)
     {
         return Err(Error::WebAuthnError("Passkey identity mismatch".into()));
     }
@@ -48,7 +54,7 @@ pub(super) async fn run(
     let identity = context
         .identity
         .clone()
-        .or_else(|| Some(crate::types::Identity::new("passkey", stored.subject)));
+        .or_else(|| Some(crate::types::Identity::new(stored.provider, stored.subject)));
     Ok(Output::Pass {
         routes: Vec::new(),
         data: json!({

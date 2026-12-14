@@ -1,12 +1,11 @@
 use crate::error::Result;
 use crate::factor::passkey::Passkey as StoredPasskey;
+use crate::validator::passkey::{AuthState, RegisterState};
 use crate::validator::passkey::{DEFAULT_STATE_LIMIT, state as limit_state};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
-use webauthn_rs::prelude::{
-    Passkey as NativePasskey, PasskeyAuthentication, PasskeyRegistration, Webauthn, WebauthnBuilder,
-};
+use webauthn_rs::prelude::{Passkey as NativePasskey, Webauthn, WebauthnBuilder};
 
 /// Passkey 注册和认证选项签发器。
 pub struct Passkey {
@@ -42,10 +41,15 @@ impl Passkey {
     }
 
     /// 为新凭证签发注册选项和结构化状态。
-    pub fn issue(&self, subject: &str, name: &str, display_name: &str) -> Result<Start> {
-        if subject.trim().is_empty() {
+    pub fn issue(
+        &self,
+        identity: &crate::types::Identity,
+        name: &str,
+        display_name: &str,
+    ) -> Result<Start> {
+        if identity.subject.trim().is_empty() || identity.provider.trim().is_empty() {
             return Err(crate::error::Error::WebAuthnError(
-                "User subject cannot be empty".into(),
+                "Passkey provider and subject are required".into(),
             ));
         }
         let user_handle = Uuid::new_v4();
@@ -55,7 +59,8 @@ impl Passkey {
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
         let state = RegisterState {
             state,
-            subject: subject.to_string(),
+            provider: identity.provider.clone(),
+            subject: identity.subject.clone(),
             user_handle: user_handle.to_string(),
             display_name: display_name.to_string(),
         };
@@ -72,6 +77,19 @@ impl Passkey {
 
     /// 为已登记凭证签发认证请求选项和结构化状态。
     pub fn request(&self, passkeys: &[StoredPasskey]) -> Result<Start> {
+        let owner = passkeys
+            .first()
+            .ok_or_else(|| crate::error::Error::WebAuthnError("No registered passkeys".into()))?;
+        if owner.provider.trim().is_empty()
+            || owner.subject.trim().is_empty()
+            || passkeys
+                .iter()
+                .any(|key| key.provider != owner.provider || key.subject != owner.subject)
+        {
+            return Err(crate::error::Error::WebAuthnError(
+                "Passkey identity mismatch".into(),
+            ));
+        }
         let passkeys: Vec<NativePasskey> = passkeys
             .iter()
             .map(|passkey| {
@@ -90,26 +108,17 @@ impl Passkey {
             options: serde_json::to_value(options)
                 .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
             state: limit_state(
-                serde_json::to_string(&AuthState { state, passkeys })
-                    .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
+                serde_json::to_string(&AuthState {
+                    provider: owner.provider.clone(),
+                    subject: owner.subject.clone(),
+                    state,
+                    passkeys,
+                })
+                .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
                 self.state_limit,
             )?,
         })
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RegisterState {
-    state: PasskeyRegistration,
-    subject: String,
-    user_handle: String,
-    display_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AuthState {
-    state: PasskeyAuthentication,
-    passkeys: Vec<NativePasskey>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -31,9 +31,9 @@ absent!(Secrets {
 absent!(Factors { find_totp(&Identity) -> Option<TotpBinding>; });
 absent!(Events { record_event(&AuditEvent) -> (); });
 absent!(Passkeys {
-    save(&str, Passkey) -> ();
+    save(Passkey) -> ();
     find(&str) -> Option<Passkey>;
-    list(&str) -> Vec<Passkey>;
+    list(&Identity) -> Vec<Passkey>;
     update(&str, u32, Passkey) -> bool;
 });
 absent!(Devices {

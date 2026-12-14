@@ -2,13 +2,13 @@
 
 Bridge 是一个面向企业登录认证的 Rust 能力库。它提供密码、短信验证码、邮箱验证码、TOTP、Passkey、社交登录和企业身份源等能力，并提供可组合的登录流程。
 
-完整使用方式见 [USAGE.md](https://github.com/halo-space/bridge/blob/main/USAGE.md)。
+[使用手册](https://github.com/halo-space/bridge/blob/main/USAGE.md) · [升级到 0.7.0](https://github.com/halo-space/bridge/blob/main/USAGE.md#升级到-070) · [0.6.0 旧版手册](https://github.com/halo-space/bridge/blob/77206f61b4963bb1ccd21910c0be48073b0c8cf7/USAGE.md)
 
-**升级到 0.6.0** 前，请先查看[迁移说明](https://github.com/halo-space/bridge/blob/main/USAGE.md#升级到-060)。本次更改涉及 `Services` 的依赖注入、限流与失败结果、TOTP 绑定、Token 来源和第三方登录接口。旧流程请在原版本完成，或让用户重新发起登录。
+0.7.0 调整了异步接口、Passkey 和设备的身份来源，以及限流和发送去重的存储键。升级前请按迁移说明处理存量数据。
 
 ```toml
 [dependencies]
-halo = { package = "halo-bridge", version = "0.6" }
+halo = { package = "halo-bridge", version = "0.7" }
 ```
 
 默认启用 `full` feature。只需要核心 Pipeline、类型和算法时，可以使用 `default-features = false`；邮件、短信、社交、企业、Passkey 和外部 OIDC Provider 能力分别由 `mail`、`sms`、`social`、`enterprise`、`passkey`、`oidc` feature 控制。
@@ -151,7 +151,9 @@ pub trait Limits { /* 发送、验证频控和失败锁定 */ }
 
 页面配置使用固定能力码；自定义能力使用 `custom.*` 命名空间，例如 `custom.card`，并且必须先注册后才能被页面引用。
 
-用户输入通过 `Event::Input` 提交。`Pipeline::run` 自动推进可执行节点，遇到尚未提交的 `Input` 或 `Verify` 节点才返回 `Progress::Need`。
+使用 `cards.run(&pipeline, &services)` 检查普通登录入口。若流程一开始就要用已确认的身份校验 TOTP，请用 `cards.run_with(&pipeline, &services, &context)` 预检。详见[按节点选择依赖](USAGE.md#按节点选择依赖)。
+
+声明了输入字段的检查、签发和执行节点只接收指定字段。缺少必填字段或类型不符时，Pipeline 会在调用 Runner 之前报错。用户输入通过 `Event::Input` 提交。`Pipeline::run` 自动推进可执行节点，遇到尚未提交的 `Input` 或 `Verify` 节点才返回 `Progress::Need`。
 
 页面配置通过 `PipelineConfig` 编译，并使用 `Cards` 校验固定能力码；自定义能力例如 `custom.card` 必须先注册。节点的 `args` 会传给用户自己的 `Runner`。
 

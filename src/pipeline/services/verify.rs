@@ -17,7 +17,7 @@ pub(super) async fn captcha(
     options.captcha_verify.verify(secrets, &req).await?;
     let token = options
         .captcha_issue
-        .token(secrets, &req.id, options.code_ttl)
+        .token(secrets, &req.id, options.captcha_ttl)
         .await?;
     Ok(pass(json!({ "token": token })))
 }

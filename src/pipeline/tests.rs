@@ -404,7 +404,7 @@ fn evidence_uses_registered_secret_fields() {
         restored.context.data["input"],
         serde_json::json!({"account":"alice"})
     );
-    assert_eq!(restored.payloads["input"], restored.context.data["input"]);
+    assert!(!restored.payloads.contains_key("input"));
     run.clear();
     assert_eq!(serde_json::to_vec(&run).unwrap(), stored);
 }

@@ -44,7 +44,7 @@ impl Flow {
             ));
         }
 
-        let claims = token
+        let mut claims = token
             .verify_refresh(&req.client_id, refresh_token)
             .map_err(|error| match error {
                 Error::TokenError(message) if message == "Invalid refresh token audience" => {
@@ -54,6 +54,21 @@ impl Flow {
             })?;
         if Self::is_token_revoked(kv, refresh_token).await? {
             return Err(Error::TokenError("Refresh token revoked".into()));
+        }
+
+        // 续期只能保留原授权与客户端当前允许范围的交集，不追加新权限。
+        if let Some(scope) = &claims.scope {
+            let allowed: std::collections::HashSet<_> = client.scope.split_whitespace().collect();
+            let retained = scope
+                .split_whitespace()
+                .filter(|s| allowed.contains(s))
+                .collect::<Vec<_>>();
+            if retained.is_empty() && !scope.trim().is_empty() {
+                return Err(Error::InvalidClient(
+                    "Authorization scope is no longer allowed".into(),
+                ));
+            }
+            claims.scope = Some(retained.join(" "));
         }
 
         // 先签发并组装完整响应，确保失败时旧 Token 仍可重试。

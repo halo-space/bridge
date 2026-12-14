@@ -503,3 +503,39 @@ async fn totp_limits_distinguish_confirmed_identity_sources() {
             .all(|(_, key)| !key.contains("github") && !key.contains("user-42"))
     );
 }
+
+#[tokio::test]
+async fn same_node_name_distinguishes_operations_and_methods() {
+    let svc = defaults().limits(Policy {
+        decisions: Mutex::new(VecDeque::from([Decision::Locked { retry_after: None }; 5])),
+        ..Default::default()
+    });
+    let mut ctx = Context::default();
+    ctx.data
+        .insert("login".into(), json!({"account":"sam","phone":"sam"}));
+    for node in [
+        verify("login", "password"),
+        verify("login", "account.password"),
+        verify("login", "totp"),
+        verify("login", "sms"),
+        Node::issue("login", "sms").args(json!({"limit":5,"window":60,"lock":900})),
+    ] {
+        assert!(matches!(
+            svc.run(&node, &ctx).await.unwrap(),
+            Output::Fail {
+                reason: Reason::Locked { .. },
+                ..
+            }
+        ));
+    }
+    let calls = svc.limits.as_ref().unwrap().calls.lock().unwrap();
+    assert_eq!(calls[0].1, calls[1].1);
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| &c.1)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        4
+    );
+}

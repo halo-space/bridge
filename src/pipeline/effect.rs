@@ -41,10 +41,12 @@ impl Pipeline {
             return self.execute(run, runner).await;
         };
         runner.validate(node)?;
-        let key = node
-            .idempotency
-            .clone()
-            .unwrap_or_else(|| format!("{}:{}", run.run_id, node.id));
+        // 输入缺失时不申请外部租约，也不重放其他执行的结果。
+        let payload = super::contract::project(node, run.payloads.get(&node.id))?;
+        let key = effects.key(&run.run_id, local);
+        if key.trim().is_empty() {
+            return Err(Error::Internal("Empty effect key".into()));
+        }
         let lease = match effects.begin(&key, node.timeout.unwrap_or(60)).await? {
             Claim::Done(effect) => return self.replay(run, node, effect),
             Claim::Busy => {
@@ -55,7 +57,7 @@ impl Pipeline {
             }
             Claim::New { lease } => lease,
         };
-        let event = match self.invoke(run, node, runner).await {
+        let event = match self.invoke(run, node, runner, payload).await {
             Ok(event @ Output::Pass { .. }) => event,
             result => {
                 effects.cancel(&key, &lease).await?;

@@ -113,6 +113,56 @@ impl Pipeline {
         Ok(run.denied.is_none())
     }
 
+    // 只有同一路径上无输出的检查可以继续传递尚未校验的输入。
+    pub(super) fn forward(
+        &self,
+        run: &Run,
+        node: &Node,
+        next: &Node,
+        data: &Value,
+    ) -> (Value, bool) {
+        let previous = run.payloads.get(&node.id);
+        if matches!(node.kind, Kind::Check(_))
+            && node.edges.len() == 1
+            && data.is_null()
+            && matches!(next.kind, Kind::Check(_) | Kind::Verify(_))
+            && self.incoming(&next.id).len() == 1
+            && let Some(form) = self.input_source(run, node)
+            && let Some(values) = previous
+        {
+            let ready = form
+                .input
+                .iter()
+                .all(|(key, field)| !field.required || values.get(key).is_some());
+            return (values.clone(), ready);
+        }
+        let inherited = previous.map(|v| super::run::clean(v.clone(), &run.sensitive));
+        (merge_data(inherited, data.clone()), false)
+    }
+
+    // 仅沿实际经过的单条路径回溯。遇到分叉、汇聚、循环或有输出的检查就停止。
+    pub(super) fn input_source<'a>(&'a self, run: &Run, node: &Node) -> Option<&'a Node> {
+        let mut id = node.id.as_str();
+        for _ in 0..self.nodes.len() {
+            let parents = run.arrived.get(id)?;
+            if parents.len() != 1 {
+                return None;
+            }
+            let parent = self.nodes.get(parents.first()?)?;
+            match parent.kind {
+                Kind::Input => return Some(parent),
+                Kind::Check(_)
+                    if parent.edges.len() == 1
+                        && run.context.data.get(&parent.id).is_some_and(Value::is_null) =>
+                {
+                    id = &parent.id
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub(super) fn request(&self, run: &Run, node: &Node) -> Progress {
         let mut progress = self.need(&node.id);
         if matches!(node.kind, Kind::Verify(_))
@@ -133,22 +183,9 @@ impl Pipeline {
                 }
             };
             if node.input.is_empty() {
-                for source in run.arrived.get(&node.id).into_iter().flatten() {
-                    let parent = &self.nodes[source];
-                    if matches!(parent.kind, Kind::Input) {
-                        missing(parent);
-                    } else if matches!(parent.kind, Kind::Check(_))
-                        && run.context.data.get(source).is_some_and(Value::is_null)
-                    {
-                        for id in run.arrived.get(source).into_iter().flatten() {
-                            if matches!(self.nodes[id].kind, Kind::Input) {
-                                missing(&self.nodes[id]);
-                            }
-                        }
-                    }
+                if let Some(source) = self.input_source(run, node) {
+                    missing(source);
                 }
-                fields.sort();
-                fields.dedup();
             } else {
                 missing(node);
             }

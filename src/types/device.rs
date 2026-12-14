@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
+    pub provider: String,
     pub subject: String,
     pub name: String,
     pub public_key: String,

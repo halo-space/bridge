@@ -704,13 +704,19 @@ async fn all_keeps_distinct_fields_and_rejects_ambiguous_values() {
         );
         let (mut r, _) = p.start(Context::default()).unwrap();
         let trace = Trace::default();
+        for _ in 0..3 {
+            p.execute(&mut r, &trace).await.unwrap();
+        }
+        if !conflict {
+            assert_eq!(r.payloads["join"], json!({"a":1,"b":2}));
+        }
         let progress = p.run(&mut r, &trace).await.unwrap();
         if conflict {
             assert!(matches!(progress, Progress::Deny { .. }));
             assert!(!r.completed.contains("join"));
         } else {
             assert_eq!(progress, Progress::Done);
-            assert_eq!(r.payloads["join"], json!({"a":1,"b":2}));
+            assert!(!r.payloads.contains_key("join"));
         }
     }
 }
@@ -968,4 +974,98 @@ fn structured_reasons_keep_their_wire_format() {
         assert_eq!(serde_json::from_value::<Reason>(expected).unwrap(), reason);
     }
     assert!(serde_json::from_value::<Reason>(json!("old error string")).is_err());
+}
+
+#[tokio::test]
+async fn late_success_does_not_repeat_the_effect() {
+    struct Slow(AtomicUsize);
+    impl Runner for Slow {
+        async fn run(&self, _: &Node, _: &Context) -> Result<Output> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+            Ok(Output::Pass {
+                routes: vec![],
+                data: Value::Null,
+                identity: None,
+                at: 1,
+            })
+        }
+    }
+    let p = Pipeline::new(
+        "send",
+        vec![Node::effect("send", "sms").once(true).timeout(1).retries(1)],
+    );
+    let (mut r, _) = p.start(Context::default()).unwrap();
+    let runner = Slow(AtomicUsize::new(0));
+    assert_eq!(p.run(&mut r, &runner).await.unwrap(), Progress::Done);
+    assert_eq!(p.run(&mut r, &runner).await.unwrap(), Progress::Done);
+    assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reusable_config_scopes_a_named_effect_to_each_run() {
+    #[derive(Default)]
+    struct Log(Mutex<std::collections::HashMap<String, Effect>>);
+    impl Effects for Log {
+        async fn begin(&self, key: &str, _: u64) -> Result<Claim> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .map(Claim::Done)
+                .unwrap_or(Claim::New {
+                    lease: "one".into(),
+                }))
+        }
+        async fn complete(&self, key: &str, _: &str, e: Effect) -> Result<()> {
+            self.0.lock().unwrap().insert(key.into(), e);
+            Ok(())
+        }
+        async fn cancel(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+    }
+    let p = Pipeline::new(
+        "send",
+        vec![Node::effect("send", "sms").idempotency("notice")],
+    );
+    let trace = Trace::default();
+    let store = Log::default();
+    for _ in 0..2 {
+        let (mut r, _) = p.start(Context::default()).unwrap();
+        let mut copy = r.clone();
+        assert_eq!(
+            p.run_with(&mut r, &trace, &store).await.unwrap(),
+            Progress::Done
+        );
+        assert_eq!(
+            p.run_with(&mut copy, &trace, &store).await.unwrap(),
+            Progress::Done
+        );
+    }
+    assert_eq!(trace.0.lock().unwrap().len(), 2);
+    assert_eq!(store.0.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn generic_runner_and_effects_can_move_between_threads() {
+    fn spawn<R: Runner + 'static, E: Effects + 'static>(
+        pipeline: Pipeline,
+        mut run: Run,
+        runner: R,
+        effects: E,
+    ) -> tokio::task::JoinHandle<Result<Progress>> {
+        tokio::spawn(async move { pipeline.run_with(&mut run, &runner, &effects).await })
+    }
+    let p = Pipeline::new("log", vec![Node::effect("log", "audit").once(true)]);
+    let (r, _) = p.start(Context::default()).unwrap();
+    assert_eq!(
+        spawn(p, r, Trace::default(), Store::default())
+            .await
+            .unwrap()
+            .unwrap(),
+        Progress::Done
+    );
 }

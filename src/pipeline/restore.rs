@@ -3,8 +3,44 @@ use super::{Kind, Pipeline, Run};
 use crate::error::{Error, Result};
 use std::collections::BTreeSet;
 
-const MAX_RUN_BYTES: usize = 512 * 1024;
+pub(super) const MAX_RUN_BYTES: usize = 512 * 1024;
 const MAX_RUN_ITEMS: usize = 4096;
+
+impl Run {
+    pub(super) fn validate_size(&self) -> Result<()> {
+        if [
+            self.sensitive.len(),
+            self.ready.len(),
+            self.cancelled.len(),
+            self.activated.len(),
+            self.completed.len(),
+            self.arrived.len(),
+            self.failed.len(),
+            self.visits.len(),
+            self.attempts.len(),
+            self.submitted.len(),
+            self.payloads.len(),
+            self.effects.len(),
+            self.context.data.len(),
+            self.context.evidence.len(),
+        ]
+        .into_iter()
+        .any(|n| n > MAX_RUN_ITEMS)
+        {
+            return Err(Error::AuthFailed(
+                "Pipeline Run contains too many items".into(),
+            ));
+        }
+        self.context.validate()?;
+        for value in self.payloads.values() {
+            check_value(value, 0)?;
+        }
+        for effect in self.effects.values() {
+            check_value(&effect.data, 0)?;
+        }
+        Ok(())
+    }
+}
 
 impl Pipeline {
     /// 从调用方可信短期存储恢复 Run，并校验版本、hash、节点引用、步数和过期时间。
@@ -18,25 +54,7 @@ impl Pipeline {
         }
         let run: Run = serde_json::from_slice(bytes)
             .map_err(|error| Error::AuthFailed(format!("Invalid Pipeline Run: {error}")))?;
-        if run.sensitive.len() > MAX_RUN_ITEMS
-            || run.ready.len() > MAX_RUN_ITEMS
-            || run.cancelled.len() > MAX_RUN_ITEMS
-            || run.activated.len() > MAX_RUN_ITEMS
-            || run.completed.len() > MAX_RUN_ITEMS
-            || run.arrived.len() > MAX_RUN_ITEMS
-            || run.failed.len() > MAX_RUN_ITEMS
-            || run.visits.len() > MAX_RUN_ITEMS
-            || run.attempts.len() > MAX_RUN_ITEMS
-            || run.submitted.len() > MAX_RUN_ITEMS
-            || run.payloads.len() > MAX_RUN_ITEMS
-            || run.effects.len() > MAX_RUN_ITEMS
-            || run.context.data.len() > MAX_RUN_ITEMS
-            || run.context.evidence.len() > MAX_RUN_ITEMS
-        {
-            return Err(Error::AuthFailed(
-                "Pipeline Run contains too many items".into(),
-            ));
-        }
+        run.validate_size()?;
         self.ensure(&run)?;
         if run.has_secrets() {
             return Err(Error::AuthFailed(
@@ -49,7 +67,6 @@ impl Pipeline {
         if run.steps > self.max_steps {
             return Err(Error::AuthFailed("Pipeline step limit exceeded".into()));
         }
-        run.context.validate()?;
         let known = |id: &str| self.nodes.contains_key(id);
         if run.current.as_deref().is_some_and(|id| !known(id))
             || run.ready.iter().any(|id| !known(id))
@@ -147,12 +164,6 @@ impl Pipeline {
             return Err(Error::AuthFailed(
                 "Pipeline Run contains an invalid attempt count".into(),
             ));
-        }
-        for value in run.payloads.values() {
-            check_value(value, 0)?;
-        }
-        for effect in run.effects.values() {
-            check_value(&effect.data, 0)?;
         }
         Ok(run)
     }

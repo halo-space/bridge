@@ -721,7 +721,7 @@ impl MemPasskeys {
 }
 
 impl Passkeys for MemPasskeys {
-    async fn save(&self, subject: &str, mut passkey: Passkey) -> halo::Result<()> {
+    async fn save(&self, passkey: Passkey) -> halo::Result<()> {
         let mut data = self.data.lock().unwrap();
         if data
             .iter()
@@ -731,8 +731,7 @@ impl Passkeys for MemPasskeys {
                 "Credential ID already exists".into(),
             ));
         }
-        passkey.subject = subject.into();
-        data.push((subject.into(), passkey));
+        data.push((passkey.subject.clone(), passkey));
         Ok(())
     }
 
@@ -746,13 +745,15 @@ impl Passkeys for MemPasskeys {
             .map(|(_, passkey)| passkey.clone()))
     }
 
-    async fn list(&self, subject: &str) -> halo::Result<Vec<Passkey>> {
+    async fn list(&self, identity: &Identity) -> halo::Result<Vec<Passkey>> {
         Ok(self
             .data
             .lock()
             .unwrap()
             .iter()
-            .filter(|(stored_subject, _)| stored_subject == subject)
+            .filter(|(subject, key)| {
+                subject == &identity.subject && key.provider == identity.provider
+            })
             .map(|(_, passkey)| passkey.clone())
             .collect())
     }
@@ -844,6 +845,7 @@ impl Secrets for MemSecrets {
 
 fn test_passkey(id: &str, sign_count: u32) -> Passkey {
     Passkey {
+        provider: "local".into(),
         subject: "s1".into(),
         credential_id: id.into(),
         public_key: "key".into(),
@@ -865,19 +867,39 @@ fn test_passkey(id: &str, sign_count: u32) -> Passkey {
 #[tokio::test]
 async fn test_passkey_store_scope_and_unique_id() {
     let store = MemPasskeys::new();
-    store.save("s1", test_passkey("key-1", 1)).await.unwrap();
-    assert_eq!(store.list("s1").await.unwrap().len(), 1);
+    store.save(test_passkey("key-1", 1)).await.unwrap();
+    assert_eq!(
+        store
+            .list(&Identity::new("local", "s1"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(store.find("key-1").await.unwrap().is_some());
-    assert!(store.list("s2").await.unwrap().is_empty());
+    assert!(
+        store
+            .list(&Identity::new("local", "s2"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
-    let duplicate = store.save("s2", test_passkey("key-1", 1)).await;
+    assert!(
+        store
+            .list(&Identity::new("wechat", "s1"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let duplicate = store.save(test_passkey("key-1", 1)).await;
     assert!(duplicate.is_err());
 }
 
 #[tokio::test]
 async fn test_passkey_counter_update_is_compare_and_set() {
     let store = Arc::new(MemPasskeys::new());
-    store.save("s1", test_passkey("key-1", 1)).await.unwrap();
+    store.save(test_passkey("key-1", 1)).await.unwrap();
 
     let left = store.clone();
     let right = store.clone();
@@ -904,7 +926,11 @@ async fn test_passkey_counter_update_is_compare_and_set() {
 fn test_passkey_state_and_missing_data() {
     let webauthn = IssuePasskey::new("example.com", "https://example.com", "Halo").unwrap();
     let start = webauthn
-        .issue("00000000-0000-0000-0000-000000000001", "user", "Test user")
+        .issue(
+            &Identity::new("local", "00000000-0000-0000-0000-000000000001"),
+            "user",
+            "Test user",
+        )
         .unwrap();
     assert!(start.state.contains("user_handle"));
     assert!(start.state.contains("Test user"));
@@ -1565,7 +1591,9 @@ async fn test_passkey_fixture_register_request_verify() {
         "Halo",
     )
     .unwrap();
-    let start = issuer.issue("employee:42", "user", "User").unwrap();
+    let start = issuer
+        .issue(&Identity::new("github", "employee:42"), "user", "User")
+        .unwrap();
     let mut state: serde_json::Value = serde_json::from_str(&start.state).unwrap();
     state["state"]["rs"]["challenge"] =
         serde_json::Value::String("FQky0FqnmV5KYqFU96E9aApSIRtjXiKcVFUf8Am8iDQ".into());
@@ -1580,6 +1608,8 @@ async fn test_passkey_fixture_register_request_verify() {
         registered.credential_id,
         "KwlEDOBCBc9P1YU3NWihYLCeY-I9KGMhPap9vwHbVoI"
     );
+    assert_eq!(registered.provider, "github");
+    assert_eq!(registered.subject, "employee:42");
     assert_eq!(registered.sign_count, 0);
     assert!(registered.user_verified);
     assert!(!registered.backup_eligible);
@@ -1587,13 +1617,16 @@ async fn test_passkey_fixture_register_request_verify() {
     assert!(registered.data.is_some());
 
     let store = MemPasskeys::new();
-    store.save("s1", registered).await.unwrap();
+    store.save(registered).await.unwrap();
     let stored = store
         .find("KwlEDOBCBc9P1YU3NWihYLCeY-I9KGMhPap9vwHbVoI")
         .await
         .unwrap()
         .unwrap();
 
+    let mut other = stored.clone();
+    other.provider = "wechat".into();
+    assert!(issuer.request(&[stored.clone(), other]).is_err());
     let auth = issuer.request(&[stored]).unwrap();
     let mut auth_state: serde_json::Value = serde_json::from_str(&auth.state).unwrap();
     auth_state["state"]["ast"]["challenge"] =
@@ -1618,6 +1651,8 @@ async fn test_passkey_fixture_register_request_verify() {
         result.credential_id,
         "KwlEDOBCBc9P1YU3NWihYLCeY-I9KGMhPap9vwHbVoI"
     );
+    assert_eq!(result.provider, "github");
+    assert_eq!(result.subject, "employee:42");
     assert_eq!(result.counter, 1);
     assert!(result.user_verified);
     assert!(!result.backup_eligible);
@@ -1683,7 +1718,9 @@ async fn passkey_state_can_exceed_the_normal_pipeline_string_limit() {
     let origin = "https://etools-dev.example.com:8080";
     let issuer = IssuePasskey::new(rp, origin, "Halo").unwrap();
     let verifier = VerifyPasskey::new(rp, origin, "Halo").unwrap();
-    let start = issuer.issue("employee:42", "user", "User").unwrap();
+    let start = issuer
+        .issue(&Identity::new("github", "employee:42"), "user", "User")
+        .unwrap();
     let mut state: serde_json::Value = serde_json::from_str(&start.state).unwrap();
     state["state"]["rs"]["challenge"] =
         serde_json::json!("FQky0FqnmV5KYqFU96E9aApSIRtjXiKcVFUf8Am8iDQ");

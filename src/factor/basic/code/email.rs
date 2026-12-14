@@ -37,10 +37,7 @@ impl Email {
         scene: &str,
     ) -> Result<User> {
         let key = Code::key(scene, email);
-        Passcode::take(kv, &key, code).await?;
-
-        let user = user_store
-            .find_by_email(email)
+        let user = Passcode::take_with(kv, &key, code, user_store.find_by_email(email))
             .await?
             .ok_or(Error::UserNotFound)?;
         if !user.is_active {

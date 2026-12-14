@@ -261,24 +261,8 @@ impl Pipeline {
                 run.current = None;
                 let targets = self.activate(run, &current, targets);
                 for target in targets {
-                    // 输入后的空检查可以把待验证的凭证直接交给校验节点。
-                    let passthrough = matches!(node.kind, Kind::Check(_))
-                        && data.is_null()
-                        && run.arrived.get(&current).is_some_and(|parents| {
-                            parents
-                                .iter()
-                                .any(|id| matches!(self.nodes[id].kind, Kind::Input))
-                        })
-                        && matches!(self.nodes[&target].kind, Kind::Verify(_));
-                    let inherited = run.payloads.get(&current).cloned().map(|value| {
-                        if passthrough {
-                            value
-                        } else {
-                            clean(value, &run.sensitive)
-                        }
-                    });
-                    let payload = merge_data(inherited, data.clone());
-                    if !self.deliver(run, &current, &target, payload, passthrough)? {
+                    let (payload, submitted) = self.forward(run, node, &self.nodes[&target], &data);
+                    if !self.deliver(run, &current, &target, payload, submitted)? {
                         break;
                     }
                 }

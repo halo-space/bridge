@@ -126,14 +126,13 @@ impl Run {
     }
 
     pub(super) fn clear_completed(&mut self, preserve: Option<&str>) {
+        // 已完成节点的公开结果保留在 context，输入快照只供活动节点使用。
+        self.payloads.retain(|id, _| !self.completed.contains(id));
         for node in &self.completed {
             if preserve == Some(node.as_str()) {
                 continue;
             }
             if let Some(value) = self.context.data.get_mut(node) {
-                redact(value, &self.sensitive);
-            }
-            if let Some(value) = self.payloads.get_mut(node) {
                 redact(value, &self.sensitive);
             }
         }
@@ -180,6 +179,22 @@ struct RunWire<'a> {
     sensitive: &'a BTreeSet<String>,
 }
 
+struct Budget(usize);
+
+impl std::io::Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or_else(|| std::io::Error::other("Pipeline Run is too large"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Serialize for Run {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -190,10 +205,8 @@ impl Serialize for Run {
                 "Pipeline Run contains pending authentication material; execute or clear it before persistence",
             ));
         }
-        if let Err(error) = self.context.validate() {
-            return Err(S::Error::custom(error.to_string()));
-        }
-        RunWire {
+        self.validate_size().map_err(S::Error::custom)?;
+        let wire = RunWire {
             run_id: &self.run_id,
             context: &self.context,
             current: &self.current,
@@ -215,8 +228,11 @@ impl Serialize for Run {
             pipeline_hash: &self.pipeline_hash,
             effects: &self.effects,
             sensitive: &self.sensitive,
-        }
-        .serialize(serializer)
+        };
+        // 用紧凑 JSON 计量，避免分配第二份快照。
+        serde_json::to_writer(Budget(super::restore::MAX_RUN_BYTES), &wire)
+            .map_err(S::Error::custom)?;
+        wire.serialize(serializer)
     }
 }
 

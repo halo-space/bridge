@@ -165,11 +165,11 @@ async fn totp_distinguishes_account_lookup_from_an_existing_identity() {
     node.input.insert("code".into(), Field::new("string", true));
     let cards = Cards::new().add(Op::Verify, "totp");
     let pipeline = Pipeline::new("otp", vec![node.clone()]);
-    cards.run(&pipeline, &services).unwrap();
     let context = Context {
         identity: Some(Identity::new("company", "7")),
         ..Default::default()
     };
+    cards.run_with(&pipeline, &services, &context).unwrap();
     let (mut run, _) = pipeline.start(context).unwrap();
     let code = Totp::generate_code(&secret, pkg::time::now() as u64).unwrap();
     pipeline
@@ -422,6 +422,7 @@ async fn creating_registration_options_does_not_require_a_passkey_store() {
     }
     svc.validate(&node).unwrap();
     let ctx = Context {
+        identity: Some(Identity::new("github", "user:7")),
         data: [(
             "register".into(),
             json!({"subject":"user:7","name":"alice","display_name":"Alice"}),
@@ -439,4 +440,85 @@ async fn creating_registration_options_does_not_require_a_passkey_store() {
     assert!(
         matches!(svc.validate(&Node::verify("authenticate","passkey")),Err(Error::Missing(s)) if s.contains("verifier::Passkey"))
     );
+}
+
+#[test]
+fn totp_entry_without_account_needs_an_existing_identity() {
+    let cards = Cards::new().field(Op::Verify, "totp", "code", "string", true);
+    let cfg: PipelineConfig = serde_json::from_value(
+        json!({"start":"login","nodes":[{"id":"login","type":"verify","code":"totp"}]}),
+    )
+    .unwrap();
+    let p = cfg.compile_with(&cards).unwrap();
+    let svc = Services::new().factors(Bindings(String::new()));
+    assert!(matches!(cards.run(&p,&svc),Err(Error::Missing(s)) if s.contains("account")));
+    assert!(cards.run(&p, &svc.users(Accounts)).is_err());
+}
+
+#[test]
+fn totp_after_an_input_form_still_requires_a_login_contract() {
+    let cards =
+        Cards::new()
+            .add(Op::Input, "form")
+            .field(Op::Verify, "totp", "code", "string", true);
+    let cfg: PipelineConfig = serde_json::from_value(json!({"start":"form","nodes":[
+        {"id":"form","type":"input","code":"form","edges":[{"to":"otp"}]},
+        {"id":"otp","type":"verify","code":"totp"}
+    ]}))
+    .unwrap();
+    let p = cfg.compile_with(&cards).unwrap();
+    let svc = Services::new().factors(Bindings(String::new()));
+    assert!(cards.run(&p, &svc).is_err());
+    let context = Context {
+        identity: Some(Identity::new("company", "7")),
+        ..Default::default()
+    };
+    cards.run_with(&p, &svc, &context).unwrap();
+}
+
+#[tokio::test]
+async fn directory_outage_preserves_the_original_code_until_it_can_be_consumed() {
+    struct Outage;
+    impl Users for Outage {
+        async fn find_by_username(&self, _: &str) -> Result<Option<User>> {
+            unreachable!()
+        }
+        async fn find_by_email(&self, _: &str) -> Result<Option<User>> {
+            Err(Error::StoreError("offline".into()))
+        }
+        async fn find_by_phone(&self, _: &str) -> Result<Option<User>> {
+            Err(Error::StoreError("offline".into()))
+        }
+    }
+    for (kind, field, target) in [
+        ("sms", "phone", "13800138000"),
+        ("email", "email", "alice@example.org"),
+    ] {
+        let svc = Services::new().secrets(Memory::default()).users(Outage);
+        let key = validator::issuer::Code::scene_key(Scene::Login, target);
+        let store = svc.secrets.as_ref().unwrap();
+        let code = validator::issuer::Code::issue(store, &key, 120, 6)
+            .await
+            .unwrap();
+        let p = Pipeline::new("v", vec![Node::verify("v", kind).retries(1)]);
+        let (mut r, _) = p.start(Context::default()).unwrap();
+        let submit = || Event::Input {
+            node: "v".into(),
+            data: json!({(field):target,"code":code}),
+            at: 1,
+        };
+        p.resume(&mut r, submit()).unwrap();
+        assert!(matches!(
+            p.run(&mut r, &svc).await.unwrap(),
+            Progress::Retry {
+                reason: Reason::Unavailable,
+                ..
+            }
+        ));
+        assert_eq!(store.get(&key).await.unwrap().as_ref(), Some(&code));
+        let svc = svc.users(Accounts);
+        p.resume(&mut r, submit()).unwrap();
+        assert_eq!(p.run(&mut r, &svc).await.unwrap(), Progress::Done);
+        assert!(svc.secrets.unwrap().get(&key).await.unwrap().is_none());
+    }
 }

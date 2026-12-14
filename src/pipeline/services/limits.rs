@@ -65,6 +65,20 @@ impl<L: Limits> Guard<'_, L> {
 }
 
 fn limit_key(node: &Node, context: &Context, data: &Value) -> String {
+    let (op, code) = match &node.kind {
+        Kind::Issue(code) => ("issue", code.as_str()),
+        Kind::Verify(code) => ("verify", code.as_str()),
+        Kind::Effect(code) => ("effect", code.as_str()),
+        _ => unreachable!("only issue, verify and effect nodes have limit rules"),
+    };
+    // 同一能力的不同写法共用计数，不同操作或认证方式分别计数。
+    let code = match (op, code) {
+        ("verify", "account.password") => "password",
+        ("effect", "sms.send") => "sms",
+        ("effect", "email.send") => "email",
+        _ => code,
+    };
+    let prefix = format!("pipeline:{op}:{code}:{}:{}", node.id.len(), node.id);
     let identity = context.identity.as_ref();
     let field = |key: &str| data.get(key).and_then(Value::as_str);
     // 与实际读取的凭证保持一致。上游传来的其他字段不参与本节点计数。
@@ -92,8 +106,8 @@ fn limit_key(node: &Node, context: &Context, data: &Value) -> String {
             .chain_update(id.provider.as_bytes())
             .chain_update(id.subject.as_bytes())
             .finalize();
-        return format!("pipeline:{}:identity:{digest:x}", node.id);
+        return format!("{prefix}:identity:{digest:x}");
     }
     let digest = Sha256::digest(subject.unwrap_or("anonymous").as_bytes());
-    format!("pipeline:{}:{digest:x}", node.id)
+    format!("{prefix}:{digest:x}")
 }

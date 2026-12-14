@@ -1,13 +1,13 @@
 use crate::error::Result;
 use crate::factor::passkey::Passkey as StoredPasskey;
 use crate::store::Secrets;
+use crate::validator::passkey::{AuthState, RegisterState};
 use crate::validator::passkey::{DEFAULT_STATE_LIMIT, state as limit_state};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use url::Url;
 use webauthn_rs::prelude::{
-    Passkey as NativePasskey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Webauthn, WebauthnBuilder,
+    PublicKeyCredential, RegisterPublicKeyCredential, Webauthn, WebauthnBuilder,
 };
 
 /// Passkey 注册结果和认证结果校验器。
@@ -52,6 +52,7 @@ impl Passkey {
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
         let RegisterState {
             state,
+            provider,
             subject,
             user_handle,
             display_name,
@@ -67,6 +68,7 @@ impl Passkey {
         let public_key = serde_json::to_string(passkey.get_public_key())
             .map_err(|e| crate::error::Error::Internal(e.to_string()))?;
         Ok(StoredPasskey {
+            provider,
             subject,
             credential_id: base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(passkey.cred_id()),
@@ -118,7 +120,12 @@ impl Passkey {
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
         let state: AuthState = serde_json::from_str(&state)
             .map_err(|e| crate::error::Error::WebAuthnError(e.to_string()))?;
-        let AuthState { state, passkeys } = state;
+        let AuthState {
+            provider,
+            subject,
+            state,
+            passkeys,
+        } = state;
         let result = self
             .webauthn
             .finish_passkey_authentication(&input, &state)
@@ -135,6 +142,8 @@ impl Passkey {
                 .map_err(|e| crate::error::Error::Internal(e.to_string()))?,
         );
         Ok(Auth {
+            provider,
+            subject,
             credential_id: base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(result.cred_id()),
             counter: result.counter(),
@@ -174,21 +183,9 @@ impl Passkey {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct RegisterState {
-    state: PasskeyRegistration,
-    subject: String,
-    user_handle: String,
-    display_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AuthState {
-    state: PasskeyAuthentication,
-    passkeys: Vec<NativePasskey>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Auth {
+    pub provider: String,
+    pub subject: String,
     pub credential_id: String,
     pub counter: u32,
     pub at: i64,

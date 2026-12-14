@@ -18,6 +18,9 @@ pub(super) struct Options {
     #[cfg(feature = "passkey")]
     pub passkey_verify: Option<PasskeyVerify>,
     pub code_ttl: u64,
+    pub captcha_ttl: u64,
+    #[cfg(feature = "enterprise")]
+    pub device_ttl: u64,
     pub code_digits: usize,
 }
 
@@ -36,6 +39,9 @@ impl Default for Options {
             #[cfg(feature = "passkey")]
             passkey_verify: None,
             code_ttl: 300,
+            captcha_ttl: 300,
+            #[cfg(feature = "enterprise")]
+            device_ttl: 300,
             code_digits: 6,
         }
     }
@@ -96,7 +102,35 @@ impl<S, U, F, P, E, D, L> Services<S, U, F, P, E, D, L> {
     pub fn code(mut self, ttl: u64, digits: usize) -> Self {
         self.options.code_ttl = ttl.max(1);
         self.options.code_digits = digits.clamp(4, 12);
-        self.options.captcha_verify = self.options.captcha_verify.ttl(self.options.code_ttl);
         self
+    }
+
+    /// 人机验证通过后，短期凭证的有效秒数。
+    pub fn captcha_ttl(mut self, ttl: u64) -> Self {
+        self.options.captcha_ttl = ttl.max(1);
+        self
+    }
+
+    /// 设备签名使用的随机数有效秒数。
+    #[cfg(feature = "enterprise")]
+    pub fn device_ttl(mut self, ttl: u64) -> Self {
+        self.options.device_ttl = ttl.max(1);
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn code_settings_do_not_change_other_expirations() {
+        let services = Services::new().captcha_ttl(73).code(90, 5);
+        #[cfg(feature = "enterprise")]
+        let services = services.device_ttl(71).code(90, 5);
+        assert_eq!(services.options.code_ttl, 90);
+        assert_eq!(services.options.code_digits, 5);
+        assert_eq!(services.options.captcha_ttl, 73);
+        #[cfg(feature = "enterprise")]
+        assert_eq!(services.options.device_ttl, 71);
     }
 }

@@ -1,6 +1,17 @@
 # bridge 使用手册
 
-本文说明如何把 `halo-bridge` 接入一个登录系统。示例中的数据库、Redis、HTTP 路由和用户查询都是调用方代码；bridge 只负责认证协议、安全材料和 Pipeline 执行。
+本文说明如何把 `halo-bridge` 接入登录系统。Bridge 负责认证协议、凭证签发与校验，以及 Pipeline 执行。应用负责数据库、Redis、HTTP 路由和用户查询。
+
+## 升级到 0.7.0
+
+从 0.6 系列升级时，将依赖版本改为 `0.7`。继续使用 0.6.0 时请查阅 [0.6.0 使用手册](https://github.com/halo-space/bridge/blob/77206f61b4963bb1ccd21910c0be48073b0c8cf7/USAGE.md)。升级应用前先让旧流程执行完，或者提示用户重新开始登录。不要混用新旧版本的运行状态。
+
+1. `Runner`、`Effects`、`Resolve` 和存储接口返回的 Future 需要满足 `Send`。调用方仍可用原生 `async fn` 实现。若编译器提示某个值无法在线程间移动，检查是否持有跨越 `.await` 的非 Send 锁守卫或引用。
+2. 已经确认身份的 TOTP、Passkey 入口用 `cards.run_with(&pipeline, &services, &context)` 预检。已完成节点的结果从 `run.context.data` 读取。检查、签发和执行节点会校验声明的输入，未提供必填字段会停止执行。
+3. `Passkey` 和 `Device` 存储增加 `provider`。用原始绑定记录补齐来源，无法确定时由应用安排重新绑定。旧的 Passkey 注册和认证请求需要重新开始。`issuer::Passkey::issue` 和 `Device::new` 用 `&Identity` 传递凭证所有者。`Passkeys::save` 只接收完整凭证，`Passkeys::list` 按 `&Identity` 查询。
+4. 限流键增加操作和能力码。升级前请迁移旧计数和锁定记录，或等它们过期。两次独立登录即使都使用 `.idempotency("notice")`，也会各自发送一次通知。如需跨流程去重，由应用实现 `Effects::key`，为同一业务操作返回相同的键。等现有发送任务结束后再切换键格式。
+5. `Services::code` 只设置短信和邮件验证码。此前用它修改人机校验通过凭证或设备随机数有效期的应用，请分别调用 `captcha_ttl` 和 `device_ttl`。
+6. OIDC 刷新只保留原令牌范围与当前客户端允许范围的交集。原有范围全部被移除时返回 `Error::InvalidClient`。应用可以提示用户重新授权。
 
 ## 升级到 0.6.0
 
@@ -23,12 +34,12 @@
 
 ## 1. 安装
 
-在应用的 `Cargo.toml` 中使用包名 `halo-bridge`，代码中的库名仍然是 `halo`：
+包名是 `halo-bridge`，Rust 代码中的库名是 `halo`。以下示例使用 0.7 系列。
 
 ```toml
 [dependencies]
 # 包名是 halo-bridge，Rust 代码中的库名是 halo。
-halo = { package = "halo-bridge", version = "0.6" }
+halo = { package = "halo-bridge", version = "0.7" }
 ```
 
 业务代码通常从统一入口导入 bridge 的公共类型：
@@ -43,7 +54,7 @@ use halo::bridge::*;
 ```toml
 [dependencies]
 # 关闭默认 full feature，只编译核心能力。
-halo = { package = "halo-bridge", version = "0.6", default-features = false }
+halo = { package = "halo-bridge", version = "0.7", default-features = false }
 ```
 
 可选 feature 是 `mail`、`sms`、`social`、`enterprise`、`passkey` 和 `oidc`，`full` 会一次启用全部能力。`oidc` 只增加外部 OIDC Provider 的 HTTP 交换和 Discovery/JWKS 读取；服务端授权码、TokenResponse 和 PKCE 核心不依赖这个 feature。
@@ -63,7 +74,7 @@ halo = { package = "halo-bridge", path = "../bridge", default-features = false }
 
 ### 从 0.4 系列升级
 
-从 0.4 系列直接升级到 0.6 时，请按下表更新导入路径和调用代码。旧名称没有兼容别名。
+从 0.4 系列升级时，请先按下表更新导入路径和调用代码，再依次查看 [0.6.0](#升级到-060) 和 [0.7.0](#升级到-070) 的迁移说明。旧名称没有兼容别名。
 
 | 用途 | 当前接口 |
 | --- | --- |
@@ -185,7 +196,7 @@ let sms = Node::issue("issue", "sms")
     .args(serde_json::json!({ "limit": 1, "window": 60 }));
 ```
 
-未配置规则的节点不会访问 `Limits`。内置签发、发送和校验节点支持规则。检查和审计节点不接受这组参数。只对需要限制的节点同时配置 `args.limit` 和 `args.window`。`Rule::lock` 默认是 0。应用决定统计窗口、锁定条件和解锁时间，Bridge 按节点与实际验证或发送目标生成计数键。应用负责为不同业务范围隔离这些键。
+未配置规则的节点不会访问 `Limits`。内置签发、发送和校验节点支持规则。检查和审计节点不接受这组参数。只对需要限制的节点同时配置 `args.limit` 和 `args.window`。`Rule::lock` 默认是 0。应用决定统计窗口、锁定条件和解锁时间，Bridge 按操作、认证方式、节点与实际验证或发送目标生成计数键。两个入口即使都叫 `login`，密码和 TOTP 也会分别计数。`password` 与 `account.password` 使用同一套密码计数。应用负责为不同业务范围隔离这些键。
 
 | 调用方实现的方法 | 调用时机 | 应用应做什么 |
 | --- | --- | --- |
@@ -226,6 +237,8 @@ match &progress {
     _ => {}
 }
 ```
+
+短信和邮件登录时，Bridge 先核对验证码，再查询账号，最后用 `take_if` 原子消费。账号存储临时不可用时，验证码仍按原来的时间过期。配置了重试次数的流程可以提示用户重填原验证码。已经过期、替换或用掉的验证码需要重新获取。是否发送新码由应用决定。
 
 短信、邮箱验证码和 TOTP 错误使用 `Reason::InvalidCode`。只有底层明确报告过期时才返回 `Reason::ExpiredCode`。自定义 Runner 可用 `Reason::Custom` 携带稳定标识，避免放入密码、验证码或底层错误详情。直接调用 `Code::issue_with_rate` 时，限流和锁定分别以 `Error::Limited` 和 `Error::Locked` 返回。
 
@@ -524,7 +537,29 @@ fn login(users: impl Users, events: impl Events) -> impl Runner {
 | `issue(passkey)` 发起认证 | `.passkey_issue(issuer).passkeys(passkeys)`，已有身份 | `passkey` |
 | `verify(passkey)` 完成认证 | `.passkey_verify(verifier).passkeys(passkeys).secrets(secrets)` | `passkey` |
 
-直接用账号登录时，在 TOTP 的 `Card` 上把 `account` 和 `code` 都声明为必填，预检就能提前发现缺少 `Users`。已有身份时只需要声明 `code`。没有声明必填账号且执行时仍无身份的节点，需要在运行时补查 `Users`。不要让客户端指定已经确认的身份。
+TOTP 有两种常用接法。先看用户进入流程时是否已经通过了身份验证。
+
+- 直接用账号和动态码登录时，在 TOTP 的 `Card` 上把 `account` 和 `code` 都声明为必填，注入 `Users` 和 `Factors`。使用 `cards.run(&pipeline, &services)?` 预检。仅声明 `code` 的入口无法识别账号，预检会报错。入口前的普通输入表单不会确认身份。
+- 已经验证过身份时，只声明 `code`，只需注入 `Factors`。如果密码校验就在这条流程里，仍用普通预检。若应用在流程开始前就确认了身份，请像下面这样把初始上下文传给预检。
+
+```rust
+// 应用从前一步成功的服务端认证中取得身份。不要直接使用浏览器提交的身份。
+let context = Context {
+    identity: Some(verified_identity),
+    ..Context::default()
+};
+
+// 这条流程从二次验证开始，只读取该身份绑定的 TOTP 参数。
+let services = Services::new().factors(factors);
+
+// 预检只检查入口条件和依赖，不读取密钥，也不执行验证。
+cards.run_with(&pipeline, &services, &context)?;
+
+// 启动时仍需传入本次登录的可信身份。预检不会把身份写进共享配置。
+let (mut run, progress) = pipeline.start(context)?;
+```
+
+预检可以判断入口条件，无法预测后续自定义 Runner 会返回什么身份。后续 TOTP 节点执行时仍会按实际身份检查依赖。
 
 #### 怎么定位配置缺项
 
@@ -631,6 +666,10 @@ let progress = pipeline.run(&mut run, &runner).await?;
 
 调用方只提交 `Event::Input`。`Event::Pass` 和 `Event::Fail` 是 Runner 返回给 Pipeline 的内部结果，不能用来手工把密码、TOTP、Passkey 或其他校验节点标记为通过。需要输入的 `Verify` 节点也使用 `Event::Input` 提交原始数据，提交后再调用 `run` 由 Runner 完成检查。
 
+声明输入后，`Check`、`Issue`、`Effect` 会从上游数据中提取自己需要的字段，再检查类型和必填项。缺少数据时不会调用该节点的 Runner，也不会申请外部执行租约。未声明输入字段的自定义节点仍接收当前路径的输入。
+
+例如，登录表单接收账号和密码，接下来两次检查都只声明 `account`，最后的密码校验声明 `account` 和 `password`。只要中间检查沿单条路径返回 `data: Value::Null`，两次检查就都只看到账号，校验节点仍能收到密码。验证完成后，后面的审计节点不会继承密码。遇到分叉、汇聚或有输出的检查时，不会按这条规则自动转交密码。请根据 `Need.fields` 收集仍缺少的输入。
+
 签发节点的结果会放在 `run.context.data` 中。只把 Passkey 的 `options` 或验证码图片等展示数据交给浏览器。Passkey 的 `state` 留在服务端，由应用设置过期时间并在校验时取回。含有这些敏感值的 `Run` 不能直接序列化。
 
 `Done` 表示配置的步骤已执行完。只有发短信的流程也能返回 `Done`。签发应用 Token 前，调用方还要确认流程包含所需验证，并检查 `run.context.identity`。收到 `Retry`、`Deny` 或 `Need` 时都不能签发登录结果。
@@ -640,12 +679,16 @@ let progress = pipeline.run(&mut run, &runner).await?;
 如果登录需要跨 HTTP 请求继续，调用方保存序列化后的 Run，并设置自己的短期 TTL：
 
 ```rust
+// 如果下一步还需要 state 等临时数据，请先把它们另存到服务端短期存储。
+run.clear();
+// 设置这次登录的截止时间，示例给用户留出五分钟。
 let run = run.expires_at(halo::pkg::time::now() + 300);
+// 仅在序列化成功后才写入存储，避免覆盖上一份可用的记录。
 let encoded = serde_json::to_vec(&run)?;
 // 写入调用方自己的 Redis 或数据库，并设置短 TTL。
 ```
 
-序列化失败通常表示 Run 仍然包含密码、验证码、Token、state 或 nonce。正确做法是先执行或清理当前节点，再保存短期状态，而不是关闭敏感数据检查。
+`run.payloads` 只供活动节点传递输入。已完成节点的公开结果从 `run.context.data` 读取。序列化和恢复都会检查集合数量、单个值与上下文的大小。紧凑 JSON 最多 512 KiB，存储时请用 `serde_json::to_vec`。如果仍有敏感数据或超出上限，序列化会报错。只保存下一步需要的数据，大对象请由调用方另存。
 
 恢复时必须加载同一版本的 Pipeline：
 
@@ -960,7 +1003,25 @@ Passkey 通常分成签发注册/认证选项和校验浏览器返回值：
 4. 返回 `Done`
 ```
 
-`issue(passkey)` 只生成浏览器需要的选项和 state；它不是校验。`verify(passkey)` 才会验证签名、浏览器返回的请求数据、凭证 ID 和计数器，并把新的计数器交给 `Passkeys::update` 保存。两个步骤由不同的 Passkey 类型提供。
+注册和认证都要使用应用已确认的身份。注册表单里的 `subject` 必须与该身份一致，来源取自服务端上下文。按身份查询时，存储需同时匹配 `provider` 和 `subject`。例如 GitHub 和微信都返回编号 42，这两个人的凭证仍分别读取。
+
+```rust
+// identity 来自服务端上一步已验证的结果。issuer 和 verifier 使用相同的站点配置。
+let start = issuer.issue(&identity, "alice", "Alice")?;
+// 只将 start.options 返回给浏览器。应用把注册状态保存到本次请求专用的短期键中。
+secrets.set(&state_key, &start.state, 300).await?;
+// 下一次请求中，应用读取浏览器的注册结果，并从服务端取回对应的状态键。
+let state = secrets.get(&state_key).await?.ok_or(halo::Error::InvalidCredentials)?;
+// 校验成功后原子消费相同状态，不能再次用这次注册结果写入凭证。
+let credential = verifier.register_once(&secrets, &state_key, &response, &state).await?;
+// 凭证已带有身份来源和主体，存储实现同时保证凭证编号唯一。
+passkeys.save(credential).await?;
+// 下次登录时，用完整身份读取该用户的凭证，生成浏览器认证选项。
+let keys = passkeys.list(&identity).await?;
+let request = issuer.request(&keys)?;
+```
+
+`issue(passkey)` 生成浏览器需要的选项和 state。`verify(passkey)` 才会验证签名、浏览器返回的请求数据、凭证 ID 和计数器，并把新的计数器交给 `Passkeys::update` 保存。两个步骤由不同的 Passkey 类型提供。
 
 调用方负责：
 
@@ -1471,6 +1532,20 @@ impl<K: Secrets> Runner for GithubLogin<'_, K> {
 
 ## 8. Secret、Effects 和超时
 
+### 分开设置有效期
+
+```rust
+// 下面的时间都以秒为单位。只有 device_ttl 需要 enterprise 功能。
+let services = Services::new()
+    .code(180, 6)       // 短信和邮件共用六位验证码，三分钟内有效。
+    .captcha_ttl(60)    // 人机校验通过后，返回给应用的短期凭证一分钟内有效。
+    .device_ttl(90);    // 设备需要在九十秒内用随机数完成签名。
+```
+
+这三个有效期默认各为 300 秒。图片或滑块本身的有效期由 `issuer::Captcha::new` 决定。校验器内部记录通过状态的时长由 `verifier::Captcha::ttl` 决定。
+
+### 引用密钥与协调外部操作
+
 页面或 Pipeline JSON 中只保存 Secret 引用：
 
 ```rust
@@ -1488,12 +1563,11 @@ let reference = halo::bridge::secret("sms.tencent.secret");
 // 在同一次登录中只执行一次。跨进程执行时默认使用 Run ID 和节点 ID 组合成键。
 let audit = Node::effect("audit", "audit").once(true);
 
-// 如果应用已有唯一的操作编号，可以显式提供完整的键。不要让不同登录共用固定字符串。
-let send = Node::effect("send", "sms.send")
-    .idempotency(format!("sms:{operation_id}"));
+// 为这次登录中的发送动作取名。相同配置用于下一次独立登录时会重新发送。
+let send = Node::effect("send", "sms.send").idempotency("login_sms");
 ```
 
-`once(true)` 让同一个 Run 不重复执行该副作用，`idempotency` 则提供跨进程幂等 Key。审计、短信发送、邮件发送等有外部影响的节点应考虑这两个字段。
+`once(true)` 默认采用节点 ID。`idempotency` 可以改用调用方指定的动作名。两者都只在当前 Run 内去重，同一次登录中的不同动作要使用不同名称。使用外部存储时，`Effects::key` 默认组合 Run ID 和动作名。只有不同登录确实属于同一笔业务操作时，才由应用覆盖此方法，按可信的操作编号和动作名生成共享键。
 
 跨进程运行时，实现 `Effects`，并让 `begin(key, timeout)` 在自己的存储中原子占用 Key。返回 `New { lease }` 表示当前进程拿到执行租约，返回 `Busy` 表示其他进程仍在执行，返回 `Done` 表示已经有完成结果。存储必须把 `timeout` 写入租约过期时间，进程崩溃后才能重新接管；`complete(key, lease, effect)` 和 `cancel(key, lease)` 只能由持有相同 lease 的执行者成功。Pipeline 不绑定 Redis、数据库或具体 async runtime。
 
@@ -1552,7 +1626,7 @@ Token 撤销记录只使用 Token 的摘要作为存储键，不把完整 Token 
 
 LDAP 配置支持 `timeout`，单位为秒，默认 8 秒，用于限制连接和 LDAP 操作等待时间。
 
-外部登录结果中的 `Identity.subject` 来自身份源。设备和 Passkey 记录中的 `subject` 由调用方提供。请在认证流程中使用一致的身份标识，等流程完成后再为应用令牌选择主体。
+外部登录结果中的 `Identity.subject` 来自身份源。设备和 Passkey 的 `provider` 和 `subject` 来自调用方确认的身份。请在认证流程中使用一致的身份标识，等流程完成后再为应用令牌选择主体。
 
 ## 10. 其他公共能力示例
 
@@ -1815,7 +1889,7 @@ cargo bench --bench security
 
 `Services` 只绑定固定内置能力码。调用方扩展或替换单个能力时实现自己的 `Runner`，再使用 `Fallback::new(custom, services)` 组合，不需要复制整个 `Services`。无法处理的节点按 `supports` 和能力版本选择执行器。认证拒绝不会转交备用执行器。每次登录只加载已经发布的 Pipeline，能力表在应用启动时建立。
 
-节点 `timeout` 是 bridge 对节点结果的超时判定。调用方可以使用 `Pipeline::execute_until` 传入自己的 `deadline` 和取消信号；执行前已取消或超过截止时间会返回 `Retry`。节点一旦提交，调用方就会收到实际结果。运行中的网络请求由调用方运行时中断。带 `once` 或 `idempotency` 的副作用节点使用 `Effects` 租约，调用方存储负责原子占用、完成、取消和过期接管。
+节点 `timeout` 用于判断执行是否超时。发送和审计等 `Effect` 已明确返回成功时，即使耗时超过阈值也提交成功结果，避免因为超时重复执行。若进程中断、外部租约失效或供应商没有明确回复，Bridge 无法确定外部动作是否成功。此时调用方应通过供应商的操作编号核实结果，再决定是否重试。调用方可以使用 `Pipeline::execute_until` 传入自己的 `deadline` 和取消信号；执行前已取消或超过截止时间会返回 `Retry`。节点一旦提交，调用方就会收到实际结果。运行中的网络请求由调用方运行时中断。带 `once` 或 `idempotency` 的副作用节点使用 `Effects` 租约，调用方存储负责原子占用、完成、取消和过期接管。
 
 `Context`、节点输入、Evidence 和可恢复 `Run` 有 JSON 大小、深度、字段数和字符串长度限制；Provider JSON 使用 `pkg::http::json` 限制响应体大小。对有明确类型边界的 API，使用 `Sensitive<T>` 标记密码、验证码、Token 和 Secret；JSON 状态仍会执行字段清理，作为最后一道保护。持久化前先把下次仍需使用的短期数据交给调用方安全存储，然后用 `Run::clear` 清除敏感值并设置存储 TTL。清理掉尚未校验的输入后，后续执行会重新请求输入。
 

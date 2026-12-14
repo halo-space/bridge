@@ -190,9 +190,8 @@ pub fn secret(key: impl Into<String>) -> Value {
     Secret::new(key).value()
 }
 
-#[allow(async_fn_in_trait)]
 pub trait Resolve: Send + Sync {
-    async fn secret(&self, key: &str) -> Result<String>;
+    fn secret(&self, key: &str) -> impl Future<Output = Result<String>> + Send;
 }
 
 impl Cards {
@@ -359,13 +358,39 @@ impl Cards {
     ///
     /// 这里只做兼容性预检查，不执行任何认证节点；真正执行由 `Pipeline::run` 完成。
     pub fn run<R: Runner>(&self, pipeline: &Pipeline, runner: &R) -> Result<()> {
+        self.run_with(pipeline, runner, &super::Context::default())
+    }
+
+    /// 预检从已确认身份开始的流程。调用方执行时应传入具有相同前置条件的上下文。
+    pub fn run_with<R: Runner>(
+        &self,
+        pipeline: &Pipeline,
+        runner: &R,
+        context: &super::Context,
+    ) -> Result<()> {
         pipeline.validate()?;
+        // 连续表单不可能产生身份，首个由 Runner 执行的节点仍使用初始身份。
+        let mut entry = &pipeline.nodes[&pipeline.start];
+        for _ in 0..pipeline.nodes.len() {
+            if !matches!(entry.kind, super::Kind::Input) {
+                break;
+            }
+            let Some(edge) = entry.edges.first() else {
+                break;
+            };
+            entry = &pipeline.nodes[&edge.to];
+        }
         let mut missing = Vec::new();
         for node in pipeline.nodes() {
             if matches!(node.kind, super::Kind::Input) {
                 continue;
             }
-            match runner.validate(node) {
+            let result = if node.id == entry.id {
+                runner.validate_start(node, context)
+            } else {
+                runner.validate(node)
+            };
+            match result {
                 Err(Error::Missing(detail)) => missing.push(detail),
                 result => result?,
             }

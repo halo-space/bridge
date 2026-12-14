@@ -1,10 +1,33 @@
-use super::{Field, Node, Output};
+use super::{Field, Kind, Node, Output};
 use crate::error::{Error, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub(super) fn validate_input(fields: &BTreeMap<String, Field>, data: &Value) -> Result<()> {
     validate_fields("input", fields, data)
+}
+
+// 自动节点只读取声明的字段。保留分支中其余数据供后续节点使用。
+pub(super) fn project(node: &Node, data: Option<&Value>) -> Result<Option<Value>> {
+    if matches!(node.kind, Kind::Verify(_)) {
+        validate_input(&node.input, data.unwrap_or(&Value::Null))?;
+        return Ok(data.cloned());
+    }
+    if matches!(node.kind, Kind::Input) || node.input.is_empty() {
+        return Ok(data.cloned());
+    }
+    let value = match data {
+        Some(Value::Object(values)) => Value::Object(
+            node.input
+                .keys()
+                .filter_map(|name| values.get(name).map(|v| (name.clone(), v.clone())))
+                .collect(),
+        ),
+        None | Some(Value::Null) => Value::Object(Default::default()),
+        Some(_) => return Err(Error::AuthFailed("Pipeline input must be an object".into())),
+    };
+    validate_input(&node.input, &value)?;
+    Ok(Some(value))
 }
 
 pub(super) fn validate_output(node: &Node, output: &Output) -> Result<()> {

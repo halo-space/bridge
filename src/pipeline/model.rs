@@ -262,13 +262,13 @@ impl Context {
     pub(crate) fn view(
         &self,
         node: &str,
-        data: Option<&Value>,
+        data: Option<Value>,
         evidence: Vec<Evidence>,
         names: &std::collections::BTreeSet<String>,
     ) -> Self {
         let mut current = Map::new();
         if let Some(data) = data {
-            current.insert(node.to_string(), data.clone());
+            current.insert(node.to_string(), data);
         }
         Self {
             protocol: self.protocol.clone(),
@@ -379,7 +379,6 @@ pub enum Output {
 }
 
 /// 调用方提供的节点执行器。执行器内部调用现有 issuer、sender、verifier 和 factor。
-#[allow(async_fn_in_trait)]
 pub trait Runner: Send + Sync {
     fn supports(&self, _node: &Node) -> bool {
         true
@@ -394,11 +393,16 @@ pub trait Runner: Send + Sync {
         }
     }
 
+    /// 发布时检查入口能否使用调用方提供的初始上下文。此时不执行认证。
+    fn validate_start(&self, node: &Node, _context: &Context) -> Result<()> {
+        self.validate(node)
+    }
+
     fn version(&self, _node: &Node) -> u16 {
         1
     }
 
-    async fn run(&self, node: &Node, context: &Context) -> Result<Output>;
+    fn run(&self, node: &Node, context: &Context) -> impl Future<Output = Result<Output>> + Send;
 }
 
 /// 调用方提供的副作用幂等存储。
@@ -413,14 +417,23 @@ pub enum Claim {
     Done(Effect),
 }
 
-#[allow(async_fn_in_trait)]
 pub trait Effects: Send + Sync {
+    /// 默认只在同一次登录中去重。确需跨流程复用时，调用方可以用业务操作编号构造键。
+    fn key(&self, run_id: &str, local: &str) -> String {
+        format!("{run_id}:{local}")
+    }
+
     /// 原子占用 key，并创建 `timeout` 秒的租约。过期后允许其他进程接管。
-    async fn begin(&self, key: &str, timeout: u64) -> Result<Claim>;
+    fn begin(&self, key: &str, timeout: u64) -> impl Future<Output = Result<Claim>> + Send;
     /// 只有持有同一个 lease 的执行者才能提交完成结果。
-    async fn complete(&self, key: &str, lease: &str, effect: Effect) -> Result<()>;
+    fn complete(
+        &self,
+        key: &str,
+        lease: &str,
+        effect: Effect,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// 只有持有同一个 lease 的执行者才能释放占用。
-    async fn cancel(&self, key: &str, lease: &str) -> Result<()>;
+    fn cancel(&self, key: &str, lease: &str) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// 在内置能力之外组合自定义节点处理器。
@@ -454,6 +467,17 @@ where
         } else {
             match self.backup.validate(node) {
                 Err(Error::Unsupported(_)) => self.primary.validate(node),
+                result => result,
+            }
+        }
+    }
+
+    fn validate_start(&self, node: &Node, context: &Context) -> Result<()> {
+        if self.primary.supports(node) {
+            self.primary.validate_start(node, context)
+        } else {
+            match self.backup.validate_start(node, context) {
+                Err(Error::Unsupported(_)) => self.primary.validate_start(node, context),
                 result => result,
             }
         }

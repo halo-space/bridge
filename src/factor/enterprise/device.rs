@@ -17,14 +17,15 @@ pub struct DeviceProof {
 impl Device {
     pub fn new(
         id: impl Into<String>,
-        subject: impl Into<String>,
+        identity: &crate::types::Identity,
         name: impl Into<String>,
         public_key: impl Into<String>,
         at: i64,
     ) -> Self {
         Self {
             id: id.into(),
-            subject: subject.into(),
+            provider: identity.provider.clone(),
+            subject: identity.subject.clone(),
             name: name.into(),
             public_key: public_key.into(),
             enabled: true,
@@ -98,7 +99,13 @@ mod tests {
         let public = RsaPublicKey::from(&private)
             .to_public_key_pem(sad_rsa::pkcs8::LineEnding::LF)
             .unwrap();
-        let device = Device::new("d1", "u1", "laptop", public, 100);
+        let device = Device::new(
+            "d1",
+            &crate::types::Identity::new("local", "u1"),
+            "laptop",
+            public,
+            100,
+        );
         let message = "d1:nonce:100";
         let digest = Sha256::digest(message.as_bytes());
         let signature = private
@@ -116,7 +123,13 @@ mod tests {
 
     #[tokio::test]
     async fn issues_a_single_use_nonce() {
-        let device = Device::new("d1", "u1", "laptop", "unused", 100);
+        let device = Device::new(
+            "d1",
+            &crate::types::Identity::new("local", "u1"),
+            "laptop",
+            "unused",
+            100,
+        );
         let store = Mem::default();
         let nonce = device.issue_nonce(&store, 60).await.unwrap();
         assert!(

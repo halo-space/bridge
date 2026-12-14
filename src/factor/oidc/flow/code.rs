@@ -76,7 +76,7 @@ impl Flow {
         kv: &K,
         req: &TokenRequest,
     ) -> Result<AuthCode> {
-        let (auth_code, key, val) = Self::read_code(client_store, kv, req).await?;
+        let (auth_code, key, val, _) = Self::read_code(client_store, kv, req).await?;
         if !kv.take_if(&key, &val).await? {
             return Err(Error::InvalidCode);
         }
@@ -90,7 +90,7 @@ impl Flow {
         client_store: &CS,
         kv: &K,
         req: &TokenRequest,
-    ) -> Result<(AuthCode, String, String)> {
+    ) -> Result<(AuthCode, String, String, bool)> {
         let code_str = req.code.as_deref().ok_or(Error::InvalidCode)?;
 
         if req.grant_type != "authorization_code" {
@@ -169,7 +169,11 @@ impl Flow {
             return Err(Error::InvalidPkce);
         }
 
-        Ok((auth_code, key, val))
+        let refresh = client
+            .grant_types
+            .iter()
+            .any(|grant| grant == "refresh_token");
+        Ok((auth_code, key, val, refresh))
     }
 
     /// 将授权码或 Refresh Token 兑换为标准 OIDC TokenResponse。
@@ -183,16 +187,8 @@ impl Flow {
             return Self::refresh_token(client_store, token, kv, req).await;
         }
 
-        let (auth_code, key, val) = Self::read_code(client_store, kv, req).await?;
-        let client = client_store
-            .find_client(&req.client_id)
-            .await?
-            .ok_or_else(|| Error::InvalidClient(req.client_id.clone()))?;
-        let (access_token, refresh_token) = if client
-            .grant_types
-            .iter()
-            .any(|grant| grant == "refresh_token")
-        {
+        let (auth_code, key, val, refresh) = Self::read_code(client_store, kv, req).await?;
+        let (access_token, refresh_token) = if refresh {
             let (access, refresh) = token.issue_identity(
                 req.client_id.clone(),
                 &auth_code.identity,

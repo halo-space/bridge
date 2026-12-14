@@ -11,8 +11,15 @@ pub(super) async fn run(
             .get("subject")
             .and_then(Value::as_str)
             .ok_or_else(|| Error::AuthFailed("Missing field: subject".into()))?;
+        let identity = context
+            .identity
+            .as_ref()
+            .ok_or_else(|| Error::Missing("Passkey registration requires an identity".into()))?;
+        if identity.subject != subject {
+            return Err(Error::InvalidCredentials);
+        }
         let start = passkey.issue(
-            subject,
+            identity,
             string(data, "name")?.as_str(),
             string(data, "display_name")?.as_str(),
         )?;
@@ -22,16 +29,17 @@ pub(super) async fn run(
             "state": start.state,
         })));
     }
-    let subject = context
-        .identity
-        .as_ref()
-        .ok_or(Error::UserNotFound)?
-        .subject
-        .clone();
+    let identity = context.identity.as_ref().ok_or(Error::UserNotFound)?;
     let passkeys = store
         .ok_or_else(|| Error::Missing("Passkeys".into()))?
-        .list(&subject)
+        .list(identity)
         .await?;
+    if passkeys
+        .iter()
+        .any(|key| key.provider != identity.provider || key.subject != identity.subject)
+    {
+        return Err(Error::InvalidCredentials);
+    }
     let start = passkey.request(&passkeys)?;
     Ok(pass(json!({
         "mode": "request",

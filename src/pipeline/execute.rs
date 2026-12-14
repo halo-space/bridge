@@ -1,4 +1,4 @@
-use super::contract::{validate_input, validate_output};
+use super::contract::{project, validate_output};
 use super::{Context, Effects, Event, Kind, Node, Output, Pipeline, Progress, Reason, Run, Runner};
 use crate::error::{Error, Result};
 use serde_json::Value;
@@ -21,13 +21,9 @@ impl Pipeline {
         run: &Run,
         node: &Node,
         runner: &R,
+        payload: Option<Value>,
     ) -> Result<Output> {
-        runner.validate(node)?;
         let id = &node.id;
-        let payload = run.payloads.get(id);
-        if matches!(node.kind, Kind::Verify(_)) {
-            validate_input(&node.input, payload.unwrap_or(&Value::Null))?;
-        }
         let mut context: Context =
             run.context
                 .view(id, payload, self.evidence(run, id), &run.sensitive);
@@ -55,6 +51,8 @@ impl Pipeline {
                 return Ok(Output::Fail { reason, retry });
             }
             Ok(denial @ Output::Deny { .. }) => denial,
+            // 发送、审计等外部操作已明确成功。超时不能撤销结果，更不能重复执行。
+            Ok(pass @ Output::Pass { .. }) if matches!(node.kind, Kind::Effect(_)) => pass,
             Ok(_)
                 if node
                     .timeout
@@ -132,12 +130,14 @@ impl Pipeline {
             return Ok(progress);
         }
         let node = self.current(run)?;
+        runner.validate(node)?;
+        let payload = project(node, run.payloads.get(&node.id))?;
         if let Some(key) = node.effect_key()
             && let Some(effect) = run.effects.get(key).cloned()
         {
             return self.replay(run, node, effect);
         }
-        let output = self.invoke(run, node, runner).await?;
+        let output = self.invoke(run, node, runner, payload).await?;
         self.commit(run, node, output)
     }
 
@@ -163,35 +163,34 @@ impl Pipeline {
         self.execute(run, runner).await
     }
 
-    async fn drive(
-        &self,
-        run: &mut Run,
-        mut step: impl AsyncFnMut(&mut Run) -> Result<Progress>,
-    ) -> Result<Progress> {
-        loop {
-            if let Some(progress) = self.stopped(run)? {
-                return Ok(progress);
-            }
-            if run.current.is_none() {
-                return self.advance(run);
-            }
-            let node = self.current(run)?;
-            if matches!(node.kind, Kind::Input)
-                || (matches!(node.kind, Kind::Verify(_)) && !run.submitted.contains(&node.id))
-            {
-                return Ok(self.request(run, node));
-            }
-            let progress = step(run).await?;
-            if !matches!(progress, Progress::Need { .. }) {
-                return Ok(progress);
-            }
+    // 同步判断是否需要暂停，让两种执行入口直接等待具体的 Send Future。
+    fn pause(&self, run: &mut Run) -> Result<Option<Progress>> {
+        if let Some(progress) = self.stopped(run)? {
+            return Ok(Some(progress));
         }
+        if run.current.is_none() {
+            return self.advance(run).map(Some);
+        }
+        let node = self.current(run)?;
+        if matches!(node.kind, Kind::Input)
+            || (matches!(node.kind, Kind::Verify(_)) && !run.submitted.contains(&node.id))
+        {
+            return Ok(Some(self.request(run, node)));
+        }
+        Ok(None)
     }
 
     /// 自动推进到需要输入、重试、拒绝或完成。
     pub async fn run<R: Runner>(&self, run: &mut Run, runner: &R) -> Result<Progress> {
-        self.drive(run, async |state| self.execute(state, runner).await)
-            .await
+        loop {
+            if let Some(progress) = self.pause(run)? {
+                return Ok(progress);
+            }
+            let progress = self.execute(run, runner).await?;
+            if !matches!(progress, Progress::Need { .. }) {
+                return Ok(progress);
+            }
+        }
     }
 
     /// 通过调用方的 Effects 存储协调单次副作用。
@@ -201,10 +200,15 @@ impl Pipeline {
         runner: &R,
         effects: &E,
     ) -> Result<Progress> {
-        self.drive(run, async |state| {
-            self.execute_with(state, runner, effects).await
-        })
-        .await
+        loop {
+            if let Some(progress) = self.pause(run)? {
+                return Ok(progress);
+            }
+            let progress = self.execute_with(run, runner, effects).await?;
+            if !matches!(progress, Progress::Need { .. }) {
+                return Ok(progress);
+            }
+        }
     }
 }
 fn retryable(error: &Error) -> bool {
